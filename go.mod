@@ -88,9 +88,9 @@ require (
 	go.etcd.io/etcd/client/v3 v3.7.3
 	go.mongodb.org/mongo-driver v1.17.9
 	go.opencensus.io v0.24.0 // indirect
-	gocloud.dev v0.49.0
+	gocloud.dev v0.50.0
 	gocloud.dev/pubsub/natspubsub v0.49.0
-	gocloud.dev/pubsub/rabbitpubsub v0.47.0
+	gocloud.dev/pubsub/rabbitpubsub v0.50.0
 	golang.org/x/crypto v0.58.0
 	golang.org/x/exp v0.0.0-20261014143641-f0251eb4aa3e
 	golang.org/x/image v0.46.0
