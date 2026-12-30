@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 )
@@ -26,18 +27,30 @@ func NewReplicator(sourceConfig util.Configuration, configPrefix string, dataSin
 
 	source := &source.FilerSource{}
 	source.Initialize(sourceConfig, configPrefix)
+	source.SetFilerTokenSource(security.FilerAdminToken)
 
 	if err := repl_util.InitializeSSEForReplication(source); err != nil {
 		glog.Warningf("SSE initialization failed: %v (encrypted objects may fail to replicate)", err)
 	}
 
 	dataSink.SetSourceFiler(source)
+	if tokenSink, ok := dataSink.(interface {
+		SetFilerTokenSource(security.FilerTokenSource)
+	}); ok {
+		tokenSink.SetFilerTokenSource(security.FilerAdminToken)
+	}
 
 	return &Replicator{
 		sink:        dataSink,
 		source:      source,
 		excludeDirs: sourceConfig.GetStringSlice(configPrefix + "excludeDirectories"),
 	}
+}
+
+// CheckSinkDigest refuses a filer sink whose filer uses a different digest
+// from the source filer's; see CheckSinkDigest.
+func (r *Replicator) CheckSinkDigest() error {
+	return CheckSinkDigest(r.source.GrpcAddress(), r.source.Digest, r.sink)
 }
 
 func (r *Replicator) Replicate(ctx context.Context, key string, message *filer_pb.EventNotification) error {
@@ -54,8 +67,9 @@ func (r *Replicator) Replicate(ctx context.Context, key string, message *filer_p
 	// For rename events (both old and new entry present), check both paths
 	// against the source directory. Convert cross-boundary renames to
 	// create or delete so the sink stays consistent.
+	var newFullPath, targetParent string
 	if oldEntry != nil && newEntry != nil {
-		newFullPath, targetParent := metadataEventTarget(key, newEntry, newParentPath)
+		newFullPath, targetParent = metadataEventTarget(key, newEntry, newParentPath)
 		newInSource := util.IsEqualOrUnder(newFullPath, r.source.Dir) && !r.isExcluded(newFullPath)
 
 		if !oldInSource && !newInSource {
@@ -92,9 +106,8 @@ func (r *Replicator) Replicate(ctx context.Context, key string, message *filer_p
 	newSinkKey := oldSinkKey
 	newSinkParentPath := newParentPath
 	if oldEntry != nil && newEntry != nil {
-		targetSourceKey, targetSourceParent := metadataEventTarget(key, newEntry, newParentPath)
-		newSinkKey = r.sourceToSinkKey(targetSourceKey, dateKey)
-		newSinkParentPath = r.sourceToSinkPath(targetSourceParent, dateKey)
+		newSinkKey = r.sourceToSinkKey(newFullPath, dateKey)
+		newSinkParentPath = r.sourceToSinkPath(targetParent, dateKey)
 	} else if newParentPath != "" && util.IsEqualOrUnder(newParentPath, r.source.Dir) {
 		newSinkParentPath = r.sourceToSinkPath(newParentPath, dateKey)
 	}
@@ -122,7 +135,7 @@ func (r *Replicator) Replicate(ctx context.Context, key string, message *filer_p
 		// old, so a crash between the two leaves the entry visible under both names
 		// rather than gone.
 		glog.V(4).Infof("creating renamed %v", newSinkKey)
-		if err := r.sink.CreateEntry(newSinkKey, newEntry, message.Signatures); err != nil {
+		if err := sink.CreateRenameTarget(r.sink, newSinkKey, util.FullPath(newFullPath), newEntry, message.Signatures); err != nil {
 			return fmt.Errorf("create renamed entry %v: %w", newSinkKey, err)
 		}
 		return sink.DeleteEntryVersion(r.sink, oldSinkKey, oldEntry, 0, false, false, message.Signatures)
@@ -172,16 +185,19 @@ func metadataEventTarget(key string, newEntry *filer_pb.Entry, newParentPath str
 	return util.Join(targetParent, newEntry.Name), targetParent
 }
 
-func ReadFilerSignature(grpcDialOption grpc.DialOption, filer pb.ServerAddress) (filerSignature int32, readErr error) {
-	if readErr = pb.WithFilerClient(false, 0, filer, grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+// ReadFilerSignature returns the filer's signature and the digest it reports,
+// empty for a filer that predates the setting.
+func ReadFilerSignature(grpcDialOption grpc.DialOption, filer pb.ServerAddress, tokenSource security.FilerTokenSource) (filerSignature int32, digest string, readErr error) {
+	if readErr = pb.WithGrpcFilerClient(false, 0, filer, grpcDialOption, tokenSource, func(client filer_pb.SeaweedFilerClient) error {
 		if resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{}); err != nil {
 			return fmt.Errorf("GetFilerConfiguration %s: %v", filer, err)
 		} else {
 			filerSignature = resp.Signature
+			digest = resp.Digest
 		}
 		return nil
 	}); readErr != nil {
-		return 0, readErr
+		return 0, "", readErr
 	}
-	return filerSignature, nil
+	return filerSignature, digest, nil
 }

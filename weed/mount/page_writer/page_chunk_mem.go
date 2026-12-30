@@ -56,7 +56,7 @@ func (mc *MemChunk) WriteDataAt(src []byte, offset int64, tsNs int64) (n int) {
 	return
 }
 
-func (mc *MemChunk) ReadDataAt(p []byte, off int64, tsNs int64) (maxStop int64) {
+func (mc *MemChunk) ReadDataAt(p []byte, off int64, tsNs int64) (maxStop int64, err error) {
 	mc.RLock()
 	defer mc.RUnlock()
 
@@ -101,6 +101,12 @@ func (mc *MemChunk) WrittenSize() int64 {
 
 func (mc *MemChunk) LastWriteTsNs() int64 {
 	return mc.lastWriteTsNs.Load()
+}
+
+func (mc *MemChunk) writtenRanges() []fileRange {
+	mc.RLock()
+	defer mc.RUnlock()
+	return mc.usage.fileRanges(int64(mc.logicChunkIndex) * mc.chunkSize)
 }
 
 func (mc *MemChunk) SaveContent(saveFn SaveToStorageFunc) {

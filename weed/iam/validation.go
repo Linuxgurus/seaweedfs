@@ -1,6 +1,7 @@
 package iam
 
 import (
+	"crypto/fips140"
 	"fmt"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -24,9 +25,25 @@ func ValidateCallerSuppliedAccessKeyId(accessKeyId string) error {
 	return nil
 }
 
+// Fips140MinSecretAccessKeyLength is the shortest SecretAccessKey SigV4 can
+// use under GODEBUG=fips140=only. The SigV4 signing key starts as an HMAC keyed
+// with "AWS4"+secret, and hmac.New panics there on keys under 14 bytes.
+const Fips140MinSecretAccessKeyLength = 10
+
+// fips140Enforced is a variable so tests can apply the fips140=only minimum
+// without running the test binary under fips140=only.
+var fips140Enforced = fips140.Enforced
+
 // ValidateCallerSuppliedSecretAccessKey checks that a caller-supplied
-// SecretAccessKey is 8 to 128 characters. Returns nil if valid.
+// SecretAccessKey is 8 to 128 characters, or 10 to 128 under
+// GODEBUG=fips140=only. Returns nil if valid.
 func ValidateCallerSuppliedSecretAccessKey(secretAccessKey string) error {
+	if fips140Enforced() {
+		if len(secretAccessKey) < Fips140MinSecretAccessKeyLength || len(secretAccessKey) > 128 {
+			return fmt.Errorf("SecretAccessKey must be between %d and 128 characters under GODEBUG=fips140=only", Fips140MinSecretAccessKeyLength)
+		}
+		return nil
+	}
 	if len(secretAccessKey) < 8 || len(secretAccessKey) > 128 {
 		return fmt.Errorf("SecretAccessKey must be between 8 and 128 characters")
 	}
@@ -41,6 +58,16 @@ type AccessKeyOwner struct {
 	Type string
 	// Name is the identity's Name (for users) or the service account's Id.
 	Name string
+	// ParentUser is the identity a service account belongs to; empty for users.
+	ParentUser string
+}
+
+// UserName is the user the key belongs to: the identity itself, or a service account's parent.
+func (o *AccessKeyOwner) UserName() string {
+	if o.ParentUser != "" {
+		return o.ParentUser
+	}
+	return o.Name
 }
 
 // FindAccessKeyOwner scans s3cfg for an identity or service account whose
@@ -61,7 +88,7 @@ func FindAccessKeyOwner(s3cfg *iam_pb.S3ApiConfiguration, accessKeyId string) *A
 	}
 	for _, sa := range s3cfg.ServiceAccounts {
 		if sa.Credential != nil && sa.Credential.AccessKey == accessKeyId {
-			return &AccessKeyOwner{Type: "service account", Name: sa.Id}
+			return &AccessKeyOwner{Type: "service account", Name: sa.Id, ParentUser: sa.ParentUser}
 		}
 	}
 	return nil

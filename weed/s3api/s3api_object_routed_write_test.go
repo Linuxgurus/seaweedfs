@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -98,6 +99,16 @@ func TestBuildWriteCondition(t *testing.T) {
 			t.Fatalf("clause = %+v", c)
 		}
 	})
+	t.Run("If-None-Match compares weakly", func(t *testing.T) {
+		cond, ok := buildWriteCondition(reqWith(map[string]string{s3_constants.IfNoneMatch: `W/"abc"`}))
+		if !ok {
+			t.Fatal("want ok")
+		}
+		c := oneClause(t, cond)
+		if c.Kind != filer_pb.WriteCondition_IF_ETAG_NOT_MATCH || len(c.Etags) != 1 || c.Etags[0] != `W/"abc"` || !c.AllowWeak {
+			t.Fatalf("clause = %+v", c)
+		}
+	})
 	t.Run("etag list reduces", func(t *testing.T) {
 		cond, ok := buildWriteCondition(reqWith(map[string]string{s3_constants.IfMatch: `"a", "b"`}))
 		if !ok {
@@ -105,6 +116,16 @@ func TestBuildWriteCondition(t *testing.T) {
 		}
 		c := oneClause(t, cond)
 		if c.Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || len(c.Etags) != 2 || c.Etags[0] != `"a"` || c.Etags[1] != `"b"` {
+			t.Fatalf("clause = %+v", c)
+		}
+	})
+	t.Run("etag list splits outside quoted tags and drops empty elements", func(t *testing.T) {
+		cond, ok := buildWriteCondition(reqWith(map[string]string{s3_constants.IfNoneMatch: `W/"abc,def", , "x",`}))
+		if !ok {
+			t.Fatal("want ok")
+		}
+		c := oneClause(t, cond)
+		if c.Kind != filer_pb.WriteCondition_IF_ETAG_NOT_MATCH || len(c.Etags) != 2 || c.Etags[0] != `W/"abc,def"` || c.Etags[1] != `"x"` {
 			t.Fatalf("clause = %+v", c)
 		}
 	})
@@ -254,22 +275,22 @@ func TestValidateConditionalCopyHeadersAcceptsHTTPDateFormats(t *testing.T) {
 
 func TestBuildDeleteCondition(t *testing.T) {
 	t.Run("no If-Match is unconditional", func(t *testing.T) {
-		if cond := buildDeleteCondition(reqWith(nil)); cond != nil {
+		if cond := buildDeleteCondition(""); cond != nil {
 			t.Fatalf("want nil, got %v", cond)
 		}
 	})
 	t.Run("If-Match * to IF_EXISTS", func(t *testing.T) {
-		if c := oneClause(t, buildDeleteCondition(reqWith(map[string]string{s3_constants.IfMatch: "*"}))); c.Kind != filer_pb.WriteCondition_IF_EXISTS {
+		if c := oneClause(t, buildDeleteCondition("*")); c.Kind != filer_pb.WriteCondition_IF_EXISTS {
 			t.Fatalf("kind = %v", c.Kind)
 		}
 	})
 	t.Run("If-Match etag to IF_ETAG_MATCH", func(t *testing.T) {
-		if c := oneClause(t, buildDeleteCondition(reqWith(map[string]string{s3_constants.IfMatch: `"e"`}))); c.Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || len(c.Etags) != 1 || c.Etags[0] != `"e"` {
+		if c := oneClause(t, buildDeleteCondition(`"e"`)); c.Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || len(c.Etags) != 1 || c.Etags[0] != `"e"` {
 			t.Fatalf("clause = %+v", c)
 		}
 	})
 	t.Run("an ETag list carries every candidate", func(t *testing.T) {
-		c := oneClause(t, buildDeleteCondition(reqWith(map[string]string{s3_constants.IfMatch: `"a", W/"b"`})))
+		c := oneClause(t, buildDeleteCondition(`"a", W/"b"`))
 		if c.Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || len(c.Etags) != 2 || c.Etags[0] != `"a"` || c.Etags[1] != `W/"b"` {
 			t.Fatalf("clause = %+v", c)
 		}
@@ -340,7 +361,7 @@ func TestRoutedDeleteSpecificVersionUsesWormCondition(t *testing.T) {
 		},
 	}
 
-	if code := s3a.routedDeleteSpecificVersion(owner, "b", "obj", versionId, true, false, false, nil); code != s3err.ErrAccessDenied {
+	if _, code := s3a.routedDeleteSpecificVersion(owner, "b", "obj", versionId, true, false, false, nil); code != s3err.ErrAccessDenied {
 		t.Fatalf("locked version delete returned %v, want %v", code, s3err.ErrAccessDenied)
 	}
 
@@ -411,7 +432,7 @@ func TestRoutedDeleteSpecificVersionGuardsRepoint(t *testing.T) {
 	t.Run("one transaction behind the version's lock checks", func(t *testing.T) {
 		filer := &fakeTxnFiler{}
 		owner := startFakeFiler(t, filer)
-		if code := newS3a().routedDeleteSpecificVersion(owner, "b", "obj", versionId, false, false, false, nil); code != s3err.ErrNone {
+		if _, code := newS3a().routedDeleteSpecificVersion(owner, "b", "obj", versionId, false, false, false, nil); code != s3err.ErrNone {
 			t.Fatalf("delete returned %v, want %v", code, s3err.ErrNone)
 		}
 		if len(filer.reqs) != 1 {
@@ -432,7 +453,7 @@ func TestRoutedDeleteSpecificVersionGuardsRepoint(t *testing.T) {
 	t.Run("metadata-only delete keeps the data", func(t *testing.T) {
 		filer := &fakeTxnFiler{}
 		owner := startFakeFiler(t, filer)
-		if code := newS3a().routedDeleteSpecificVersion(owner, "b", "obj", versionId, false, false, true, nil); code != s3err.ErrNone {
+		if _, code := newS3a().routedDeleteSpecificVersion(owner, "b", "obj", versionId, false, false, true, nil); code != s3err.ErrNone {
 			t.Fatalf("delete returned %v, want %v", code, s3err.ErrNone)
 		}
 		if filer.lastReq.Mutations[1].IsDeleteData {
@@ -579,9 +600,9 @@ func TestRoutedMultipartFinalize(t *testing.T) {
 	}
 
 	chunks := []*filer_pb.FileChunk{{FileId: "1,01637037d6"}}
-	code := s3a.routedMultipartFinalize(owner, "b", "obj", false, "/buckets/b/obj.versions", "v_1", chunks, func(entry *filer_pb.Entry) {
+	_, code := s3a.routedMultipartFinalize(owner, "b", "obj", false, "/buckets/b/obj.versions", "v_1", chunks, func(entry *filer_pb.Entry) {
 		entry.Extended = map[string][]byte{s3_constants.SeaweedFSUploadId: []byte("up1")}
-	}, "up1", clause(filer_pb.WriteCondition_IF_NOT_EXISTS))
+	}, "up1", clause(filer_pb.WriteCondition_IF_NOT_EXISTS), nil)
 	if code != s3err.ErrNone {
 		t.Fatalf("routedMultipartFinalize = %v", code)
 	}
@@ -637,6 +658,60 @@ func TestRoutedMultipartFinalize(t *testing.T) {
 	}
 }
 
+// A routed mkfile the filer refuses keeps the refusal's sentinel, so callers
+// map it as they map the same refusal from CreateEntry.
+func TestRoutedMkFileKeepsFilerErrorCode(t *testing.T) {
+	firstMutation := int32(0)
+	fake := &fakeTxnFiler{resp: &filer_pb.ObjectTransactionResponse{
+		Error:          "mutation 0: entry name too long",
+		ErrorCode:      filer_pb.FilerError_ENTRY_NAME_TOO_LONG,
+		FailedMutation: &firstMutation,
+	}}
+	owner := startFakeFiler(t, fake)
+	s3a := &S3ApiServer{
+		option: &S3ApiServerOption{
+			BucketsPath:    "/buckets",
+			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+	}
+
+	_, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, nil, nil, "", nil)
+	if !errors.Is(err, filer_pb.ErrEntryNameTooLong) {
+		t.Fatalf("writeMultipartObject returned %v, want ErrEntryNameTooLong", err)
+	}
+	if code := filerErrorToS3Error(err); code != s3err.ErrKeyTooLongError {
+		t.Fatalf("filerErrorToS3Error(%v) = %v, want KeyTooLongError", err, code)
+	}
+}
+
+// A suspended write's finalize rides in the object's transaction, after the
+// PUT and the upload removal, so no request sees the write without it.
+func TestWriteMultipartObjectCarriesFinalize(t *testing.T) {
+	filer := &fakeTxnFiler{}
+	owner := startFakeFiler(t, filer)
+	s3a := &S3ApiServer{
+		option: &S3ApiServerOption{
+			BucketsPath:    "/buckets",
+			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+	}
+	removal, err := s3a.routedUploadRemoval(owner, "/buckets/b/.uploads/up1", "b", "up1", nil)
+	if err != nil {
+		t.Fatalf("routedUploadRemoval: %v", err)
+	}
+	finalize := []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/buckets/b", Name: "o.versions"}}
+	if _, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, "", finalize); err != nil {
+		t.Fatalf("writeMultipartObject: %v", err)
+	}
+	req := filer.lastReq
+	if req == nil || len(req.Mutations) != 3 {
+		t.Fatalf("transaction = %+v, want PUT, upload removal and finalize", req)
+	}
+	if m := req.Mutations[2]; m.Type != filer_pb.ObjectMutation_PATCH_EXTENDED || m.Name != "o.versions" {
+		t.Fatalf("last mutation = %+v, want the finalize", m)
+	}
+}
+
 // A non-versioned multipart completion removes .uploads/<id> metadata-only in
 // the same transaction as the object's PUT.
 func TestWriteMultipartObjectRemovesUploadDir(t *testing.T) {
@@ -649,14 +724,14 @@ func TestWriteMultipartObjectRemovesUploadDir(t *testing.T) {
 		},
 	}
 
-	if removal, err := s3a.routedUploadRemoval(context.Background(), "", "/buckets/b/.uploads/up1", "b", "o", "up1", &multipartCompletionState{}); removal != nil || err != nil {
+	if removal, err := s3a.routedUploadRemoval("", "/buckets/b/.uploads/up1", "b", "up1", nil); removal != nil || err != nil {
 		t.Fatalf("unrouted write should not carry the removal, got %+v, %v", removal, err)
 	}
-	removal, err := s3a.routedUploadRemoval(context.Background(), owner, "/buckets/b/.uploads/up1", "b", "o", "up1", &multipartCompletionState{})
+	removal, err := s3a.routedUploadRemoval(owner, "/buckets/b/.uploads/up1", "b", "up1", nil)
 	if err != nil {
 		t.Fatalf("routedUploadRemoval: %v", err)
 	}
-	if err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, ""); err != nil {
+	if _, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, "", nil); err != nil {
 		t.Fatalf("writeMultipartObject: %v", err)
 	}
 
@@ -750,7 +825,7 @@ func TestRoutedVersionDeleteCarriesIfMatch(t *testing.T) {
 		t.Run("version/"+tc.name, func(t *testing.T) {
 			filer := &fakeTxnFiler{resp: tc.resp}
 			owner := startFakeFiler(t, filer)
-			if code := newS3a().routedDeleteSpecificVersion(owner, "b", "obj", versionId, true, false, false, ifMatch); code != tc.want {
+			if _, code := newS3a().routedDeleteSpecificVersion(owner, "b", "obj", versionId, true, false, false, ifMatch); code != tc.want {
 				t.Fatalf("delete returned %v, want %v", code, tc.want)
 			}
 			if filer.lastReq.Mutations[0].Type != filer_pb.ObjectMutation_RECOMPUTE_LATEST {
@@ -761,7 +836,7 @@ func TestRoutedVersionDeleteCarriesIfMatch(t *testing.T) {
 		t.Run("null/"+tc.name, func(t *testing.T) {
 			filer := &fakeTxnFiler{resp: tc.resp}
 			owner := startFakeFiler(t, filer)
-			code, settled := newS3a().routedDeleteNullVersion(owner, "b", "obj", true, false, false, ifMatch)
+			_, code, settled := newS3a().routedDeleteNullVersion(owner, "b", "obj", true, false, false, ifMatch)
 			if !settled || code != tc.want {
 				t.Fatalf("delete returned (%v, %v), want (%v, true)", code, settled, tc.want)
 			}
@@ -773,10 +848,10 @@ func TestRoutedVersionDeleteCarriesIfMatch(t *testing.T) {
 	t.Run("null/transport error", func(t *testing.T) {
 		filer := &fakeTxnFiler{err: status.Error(codes.Unavailable, "response lost")}
 		owner := startFakeFiler(t, filer)
-		if code, settled := newS3a().routedDeleteNullVersion(owner, "b", "obj", false, false, false, ifMatch); !settled || code != s3err.ErrInternalError {
+		if _, code, settled := newS3a().routedDeleteNullVersion(owner, "b", "obj", false, false, false, ifMatch); !settled || code != s3err.ErrInternalError {
 			t.Fatalf("conditional delete returned (%v, %v), want (%v, true)", code, settled, s3err.ErrInternalError)
 		}
-		if code, settled := newS3a().routedDeleteNullVersion(owner, "b", "obj", false, false, false, nil); settled || code != s3err.ErrNone {
+		if _, code, settled := newS3a().routedDeleteNullVersion(owner, "b", "obj", false, false, false, nil); settled || code != s3err.ErrNone {
 			t.Fatalf("unconditional delete returned (%v, %v), want a lock-path fallback", code, settled)
 		}
 	})
@@ -789,10 +864,10 @@ func TestRoutedVersionDeleteCarriesIfMatch(t *testing.T) {
 		} {
 			fake := &fakeTxnFiler{resp: &filer_pb.ObjectTransactionResponse{Error: msg, FailedMutation: &firstMutation}}
 			owner := startFakeFiler(t, fake)
-			if code, settled := newS3a().routedDeleteNullVersion(owner, "b", "obj", false, false, false, ifMatch); !settled || code != s3err.ErrInternalError {
+			if _, code, settled := newS3a().routedDeleteNullVersion(owner, "b", "obj", false, false, false, ifMatch); !settled || code != s3err.ErrInternalError {
 				t.Fatalf("%q: conditional delete returned (%v, %v), want (%v, true)", msg, code, settled, s3err.ErrInternalError)
 			}
-			if code, settled := newS3a().routedDeleteNullVersion(owner, "b", "obj", false, false, false, nil); settled || code != s3err.ErrNone {
+			if _, code, settled := newS3a().routedDeleteNullVersion(owner, "b", "obj", false, false, false, nil); settled || code != s3err.ErrNone {
 				t.Fatalf("%q: unconditional delete returned (%v, %v), want a lock-path fallback", msg, code, settled)
 			}
 		}
@@ -823,7 +898,7 @@ func TestRoutedVersionDeleteCarriesIfMatch(t *testing.T) {
 		} {
 			fake := &fakeNestedFiler{entry: tc.entry, demote: tc.demote}
 			owner := startFakeFiler(t, fake)
-			if code, settled := newS3a().routedDeleteNullVersion(owner, "b", "obj", true, false, false, ifMatch); !settled || code != tc.want {
+			if _, code, settled := newS3a().routedDeleteNullVersion(owner, "b", "obj", true, false, false, ifMatch); !settled || code != tc.want {
 				t.Fatalf("%s: delete returned (%v, %v), want (%v, true)", tc.name, code, settled, tc.want)
 			}
 			if len(fake.reqs) != tc.txns {
@@ -851,7 +926,7 @@ func TestRoutedVersionDeleteCarriesIfMatch(t *testing.T) {
 		}
 		fake := &fakeNestedFiler{entry: object}
 		owner := startFakeFiler(t, fake)
-		if code, settled := newS3a().routedDeleteNullVersion(owner, "b", "obj", false, false, false, nil); settled || code != s3err.ErrNone || len(fake.reqs) != 1 {
+		if _, code, settled := newS3a().routedDeleteNullVersion(owner, "b", "obj", false, false, false, nil); settled || code != s3err.ErrNone || len(fake.reqs) != 1 {
 			t.Fatalf("unconditional delete returned (%v, %v) after %d transactions, want a lock-path fallback", code, settled, len(fake.reqs))
 		}
 	})
@@ -866,12 +941,12 @@ func TestRoutedVersionDeleteCarriesIfMatch(t *testing.T) {
 			}
 		}
 		del := &fakeTxnFiler{}
-		if code, settled := newS3a().routedDeleteNullVersion(startFakeFiler(t, del), "b", "obj", false, false, false, star); !settled || code != s3err.ErrNone {
+		if _, code, settled := newS3a().routedDeleteNullVersion(startFakeFiler(t, del), "b", "obj", false, false, false, star); !settled || code != s3err.ErrNone {
 			t.Fatalf("delete returned (%v, %v), want (%v, true)", code, settled, s3err.ErrNone)
 		}
 		objectKind(t, del.lastReq.Mutations[0])
 		nested := &fakeNestedFiler{entry: &filer_pb.Entry{Name: "obj", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: "text/plain"}}}
-		if code, settled := newS3a().routedDeleteNullVersion(startFakeFiler(t, nested), "b", "obj", false, false, false, star); !settled || code != s3err.ErrNone || len(nested.reqs) != 2 {
+		if _, code, settled := newS3a().routedDeleteNullVersion(startFakeFiler(t, nested), "b", "obj", false, false, false, star); !settled || code != s3err.ErrNone || len(nested.reqs) != 2 {
 			t.Fatalf("nested delete returned (%v, %v) after %d transactions, want a demote", code, settled, len(nested.reqs))
 		}
 		objectKind(t, nested.reqs[0].Mutations[0])
@@ -894,7 +969,7 @@ func TestRoutedVersionDeleteCarriesIfMatch(t *testing.T) {
 			{"absent", nil, s3err.ErrPreconditionFailed, 0},
 		} {
 			old := &fakeNestedFiler{entry: tc.entry, first: guardFailed}
-			if code, settled := newS3a().routedDeleteNullVersion(startFakeFiler(t, old), "b", "obj", false, false, false, star); !settled || code != tc.want {
+			if _, code, settled := newS3a().routedDeleteNullVersion(startFakeFiler(t, old), "b", "obj", false, false, false, star); !settled || code != tc.want {
 				t.Fatalf("older filer, %s: delete returned (%v, %v), want (%v, true)", tc.name, code, settled, tc.want)
 			}
 			if tc.want != s3err.ErrNone {

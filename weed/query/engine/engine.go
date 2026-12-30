@@ -13,11 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/query/sqltypes"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -1385,7 +1384,7 @@ func (e *SQLEngine) collectLiveLogFileNames(filerClient filer_pb.FilerClient, pa
 			if entry != nil && !entry.IsDirectory {
 				// Check if this is a log file (not a parquet file)
 				fileName := entry.Name
-				if !strings.HasSuffix(fileName, ".parquet") && !strings.HasSuffix(fileName, ".metadata") {
+				if !strings.HasSuffix(fileName, ".parquet") && !strings.HasSuffix(fileName, ".metadata") && fileName != topic.PartitionFenceName {
 					liveLogFiles = append(liveLogFiles, fileName)
 				}
 			}
@@ -3881,7 +3880,7 @@ func (e *SQLEngine) computeLiveLogMinMax(partitionPath string, columnName string
 	// Process each live log file
 	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, util.FullPath(partitionPath), "", func(entry *filer_pb.Entry, isLast bool) error {
 		// Skip parquet files and directories
-		if entry.IsDirectory || strings.HasSuffix(entry.Name, ".parquet") {
+		if entry.IsDirectory || strings.HasSuffix(entry.Name, ".parquet") || entry.Name == topic.PartitionFenceName {
 			return nil
 		}
 		// Skip files that have been converted to parquet (deduplication)
@@ -3999,69 +3998,7 @@ func (e *SQLEngine) eachLogEntryInFile(filerClient filer_pb.FilerClient, filePat
 		return fmt.Errorf("file not found: %s", filePath)
 	}
 
-	lookupFileIdFn := filer.LookupFn(filerClient)
-
-	// eachChunkFn processes each chunk's data (pattern from countRowsInLogFile)
-	eachChunkFn := func(buf []byte) error {
-		for pos := 0; pos+4 < len(buf); {
-			size := util.BytesToUint32(buf[pos : pos+4])
-			if pos+4+int(size) > len(buf) {
-				break
-			}
-
-			entryData := buf[pos+4 : pos+4+int(size)]
-
-			logEntry := &filer_pb.LogEntry{}
-			if err := proto.Unmarshal(entryData, logEntry); err != nil {
-				pos += 4 + int(size)
-				continue // Skip corrupted entries
-			}
-
-			// Call the provided function for each log entry
-			if err := fn(logEntry); err != nil {
-				return err
-			}
-
-			pos += 4 + int(size)
-		}
-		return nil
-	}
-
-	// Read file chunks and process them (pattern from countRowsInLogFile)
-	fileSize := filer.FileSize(fileEntry)
-	visibleIntervals, err := filer.NonOverlappingVisibleIntervals(context.Background(), lookupFileIdFn, fileEntry.Chunks, 0, int64(fileSize))
-	if err != nil {
-		return err
-	}
-	chunkViews := filer.ViewFromVisibleIntervals(visibleIntervals, 0, int64(fileSize))
-
-	for x := chunkViews.Front(); x != nil; x = x.Next {
-		chunk := x.Value
-		urlStrings, err := lookupFileIdFn(context.Background(), chunk.FileId)
-		if err != nil {
-			fmt.Printf("Warning: failed to lookup chunk %s: %v\n", chunk.FileId, err)
-			continue
-		}
-
-		if len(urlStrings) == 0 {
-			continue
-		}
-
-		// Read chunk data
-		// urlStrings[0] is already a complete URL (http://server:port/fileId)
-		data, _, err := util_http.Get(urlStrings[0])
-		if err != nil {
-			fmt.Printf("Warning: failed to read chunk %s from %s: %v\n", chunk.FileId, urlStrings[0], err)
-			continue
-		}
-
-		// Process this chunk
-		if err := eachChunkFn(data); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return logstore.IterateLogEntries(filerClient, fileEntry, fn)
 }
 
 // convertLogEntryToRecordValue helper method (reuse existing logic)
@@ -4094,11 +4031,7 @@ func (e *SQLEngine) convertLogEntryToRecordValue(logEntry *filer_pb.LogEntry) (*
 // extractTimestampFromFilename extracts timestamp from parquet filename
 // Format: YYYY-MM-DD-HH-MM-SS.parquet
 func (e *SQLEngine) extractTimestampFromFilename(filename string) int64 {
-	// Remove .parquet extension
-	filename = strings.TrimSuffix(filename, ".parquet")
-
-	// Parse timestamp format: 2006-01-02-15-04-05
-	t, err := time.Parse("2006-01-02-15-04-05", filename)
+	t, err := topic.ParseLogFileTime(strings.TrimSuffix(filename, ".parquet"))
 	if err != nil {
 		return 0
 	}
@@ -4128,7 +4061,7 @@ func (e *SQLEngine) extractParquetSourceFiles(fileStats []*ParquetFileStats) map
 }
 
 // countLiveLogRowsExcludingParquetSources counts live log rows but excludes files that were converted to parquet and duplicate log buffer data
-func (e *SQLEngine) countLiveLogRowsExcludingParquetSources(ctx context.Context, partitionPath string, parquetSourceFiles map[string]bool) (int64, error) {
+func (e *SQLEngine) countLiveLogRowsExcludingParquetSources(ctx context.Context, hms *HybridMessageScanner, partitionPath string, parquetSourceFiles map[string]bool) (int64, error) {
 	debugEnabled := ctx != nil && isDebugMode(ctx)
 	filerClient, err := e.catalog.brokerClient.GetFilerClient()
 	if err != nil {
@@ -4164,8 +4097,8 @@ func (e *SQLEngine) countLiveLogRowsExcludingParquetSources(ctx context.Context,
 
 	totalRows := int64(0)
 	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, util.FullPath(partitionPath), "", func(entry *filer_pb.Entry, isLast bool) error {
-		if entry.IsDirectory || strings.HasSuffix(entry.Name, ".parquet") {
-			return nil // Skip directories and parquet files
+		if entry.IsDirectory || strings.HasSuffix(entry.Name, ".parquet") || entry.Name == topic.PartitionFenceName {
+			return nil // Skip directories, parquet files, and the partition fence
 		}
 
 		// Skip files that have been converted to parquet
@@ -4185,7 +4118,7 @@ func (e *SQLEngine) countLiveLogRowsExcludingParquetSources(ctx context.Context,
 		}
 
 		// Count rows in live log file
-		rowCount, err := e.countRowsInLogFile(filerClient, partitionPath, entry)
+		rowCount, err := e.countRowsInLogFile(filerClient, hms, entry)
 		if err != nil {
 			return err
 		}
@@ -4320,101 +4253,15 @@ func (e *SQLEngine) buildLogBufferDeduplicationMap(ctx context.Context, partitio
 }
 
 // countRowsInLogFile counts rows in a single log file using SeaweedFS patterns
-func (e *SQLEngine) countRowsInLogFile(filerClient filer_pb.FilerClient, partitionPath string, entry *filer_pb.Entry) (int64, error) {
-	lookupFileIdFn := filer.LookupFn(filerClient)
-
+func (e *SQLEngine) countRowsInLogFile(filerClient filer_pb.FilerClient, hms *HybridMessageScanner, entry *filer_pb.Entry) (int64, error) {
 	rowCount := int64(0)
-
-	// eachChunkFn processes each chunk's data (pattern from read_log_from_disk.go)
-	eachChunkFn := func(buf []byte) error {
-		for pos := 0; pos+4 < len(buf); {
-			size := util.BytesToUint32(buf[pos : pos+4])
-			if pos+4+int(size) > len(buf) {
-				break
-			}
-
-			entryData := buf[pos+4 : pos+4+int(size)]
-
-			logEntry := &filer_pb.LogEntry{}
-			if err := proto.Unmarshal(entryData, logEntry); err != nil {
-				pos += 4 + int(size)
-				continue // Skip corrupted entries
-			}
-
-			// Skip control messages (publisher control, empty key, or no data)
-			if isControlLogEntry(logEntry) {
-				pos += 4 + int(size)
-				continue
-			}
-
+	err := logstore.IterateLogEntries(filerClient, entry, func(logEntry *filer_pb.LogEntry) error {
+		if hms.isRow(logEntry) {
 			rowCount++
-			pos += 4 + int(size)
 		}
 		return nil
-	}
-
-	// Read file chunks and process them (pattern from read_log_from_disk.go)
-	fileSize := filer.FileSize(entry)
-	visibleIntervals, err := filer.NonOverlappingVisibleIntervals(context.Background(), lookupFileIdFn, entry.Chunks, 0, int64(fileSize))
-	if err != nil {
-		return 0, err
-	}
-	chunkViews := filer.ViewFromVisibleIntervals(visibleIntervals, 0, int64(fileSize))
-
-	for x := chunkViews.Front(); x != nil; x = x.Next {
-		chunk := x.Value
-		urlStrings, err := lookupFileIdFn(context.Background(), chunk.FileId)
-		if err != nil {
-			fmt.Printf("Warning: failed to lookup chunk %s: %v\n", chunk.FileId, err)
-			continue
-		}
-
-		if len(urlStrings) == 0 {
-			continue
-		}
-
-		// Read chunk data
-		// urlStrings[0] is already a complete URL (http://server:port/fileId)
-		data, _, err := util_http.Get(urlStrings[0])
-		if err != nil {
-			fmt.Printf("Warning: failed to read chunk %s from %s: %v\n", chunk.FileId, urlStrings[0], err)
-			continue
-		}
-
-		// Process this chunk
-		if err := eachChunkFn(data); err != nil {
-			return rowCount, err
-		}
-	}
-
-	return rowCount, nil
-}
-
-// isControlLogEntry checks if a log entry is a control entry without actual user data
-// Control entries include:
-// - DataMessages with populated Ctrl field (publisher control signals)
-// - Entries with empty keys (filtered by subscriber)
-// - Entries with no data
-func isControlLogEntry(logEntry *filer_pb.LogEntry) bool {
-	// No data: control or placeholder
-	if len(logEntry.Data) == 0 {
-		return true
-	}
-
-	// Empty keys are treated as control entries (consistent with subscriber filtering)
-	if len(logEntry.Key) == 0 {
-		return true
-	}
-
-	// Check if the payload is a DataMessage carrying a control signal
-	dataMessage := &mq_pb.DataMessage{}
-	if err := proto.Unmarshal(logEntry.Data, dataMessage); err == nil {
-		if dataMessage.Ctrl != nil {
-			return true
-		}
-	}
-
-	return false
+	})
+	return rowCount, err
 }
 
 // discoverTopicPartitions discovers all partitions for a given topic using centralized logic
@@ -4471,7 +4318,7 @@ func (e *SQLEngine) getTopicTotalRowCount(ctx context.Context, namespace, topicN
 		// Count live log rows (with deduplication)
 		parquetSourceFiles := e.extractParquetSourceFiles(parquetStats)
 
-		liveLogCount, err := e.countLiveLogRowsExcludingParquetSources(ctx, partition, parquetSourceFiles)
+		liveLogCount, err := e.countLiveLogRowsExcludingParquetSources(ctx, hybridScanner, partition, parquetSourceFiles)
 		if err != nil {
 			return 0, fmt.Errorf("count live log rows for %s: %w", partition, err)
 		}
@@ -4519,7 +4366,7 @@ func (e *SQLEngine) getActualRowsScannedForFastPath(ctx context.Context, namespa
 		parquetSourceFiles := e.extractParquetSourceFiles(parquetStats)
 
 		// Count only live log rows that haven't been converted to parquet
-		liveLogCount, err := e.countLiveLogRowsExcludingParquetSources(ctx, partition, parquetSourceFiles)
+		liveLogCount, err := e.countLiveLogRowsExcludingParquetSources(ctx, hybridScanner, partition, parquetSourceFiles)
 		if err != nil {
 			return 0, fmt.Errorf("count live log rows for %s: %w", partition, err)
 		}

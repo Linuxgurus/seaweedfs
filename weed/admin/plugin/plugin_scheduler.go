@@ -415,6 +415,9 @@ func (r *Plugin) runJobTypeIteration(jobType string, policy schedulerPolicy) boo
 
 	if report.Complete.GetSkippedReason() != "" {
 		r.recordSchedulerDetectionSkip(jobType, report.Complete.GetSkippedReason())
+		if eligibleAfter := report.Complete.GetEligibleAfter(); eligibleAfter != nil {
+			r.bringDetectionForward(jobType, max(time.Until(eligibleAfter.AsTime()), r.schedulerTick))
+		}
 		r.recordSchedulerRunComplete(jobType, "skipped")
 		return false
 	}
@@ -524,7 +527,7 @@ func (r *Plugin) loadSchedulerPolicy(jobType string) (schedulerPolicy, bool, err
 	}
 
 	policy := schedulerPolicy{
-		DetectionInterval:      durationFromMinutes(adminRuntime.DetectionIntervalMinutes, defaultScheduledDetectionInterval),
+		DetectionInterval:      detectionInterval(adminRuntime),
 		DetectionTimeout:       durationFromSeconds(adminRuntime.DetectionTimeoutSeconds, defaultScheduledDetectionTimeout),
 		ExecutionTimeout:       durationFromSeconds(adminRuntime.ExecutionTimeoutSeconds, defaultScheduledExecutionTimeout),
 		JobTypeMaxRuntime:      durationFromSeconds(adminRuntime.JobTypeMaxRuntimeSeconds, defaultScheduledJobTypeMaxRuntime),
@@ -612,6 +615,7 @@ func (r *Plugin) ListSchedulerStates() ([]SchedulerJobTypeState, error) {
 			state.Enabled = enabled
 			if enabled {
 				state.DetectionIntervalMinutes = minutesFromDuration(policy.DetectionInterval)
+				state.DetectionIntervalSeconds = secondsFromDuration(policy.DetectionInterval)
 				state.DetectionTimeoutSeconds = secondsFromDuration(policy.DetectionTimeout)
 				state.ExecutionTimeoutSeconds = secondsFromDuration(policy.ExecutionTimeout)
 				state.JobTypeMaxRuntimeSeconds = secondsFromDuration(policy.JobTypeMaxRuntime)
@@ -678,6 +682,9 @@ func deriveSchedulerAdminRuntime(
 			defaults := descriptor.AdminRuntimeDefaults
 			if adminConfig.DetectionIntervalMinutes <= 0 {
 				adminConfig.DetectionIntervalMinutes = defaults.DetectionIntervalMinutes
+				if adminConfig.DetectionIntervalSeconds <= 0 {
+					adminConfig.DetectionIntervalSeconds = defaults.DetectionIntervalSeconds
+				}
 			}
 			if adminConfig.DetectionTimeoutSeconds <= 0 {
 				adminConfig.DetectionTimeoutSeconds = defaults.DetectionTimeoutSeconds
@@ -720,6 +727,7 @@ func deriveSchedulerAdminRuntime(
 		RetryBackoffSeconds:           defaults.RetryBackoffSeconds,
 		JobTypeMaxRuntimeSeconds:      defaults.JobTypeMaxRuntimeSeconds,
 		ExecutionTimeoutSeconds:       defaults.ExecutionTimeoutSeconds,
+		DetectionIntervalSeconds:      defaults.DetectionIntervalSeconds,
 	}
 }
 
@@ -860,9 +868,25 @@ func (r *Plugin) loadSchedulerClusterContext(ctx context.Context) (*plugin_pb.Cl
 	clusterCtx, cancel := context.WithTimeout(ctx, defaultClusterContextTimeout)
 	defer cancel()
 
-	clusterContext, err := r.clusterContextProvider(clusterCtx)
-	if err != nil {
-		return nil, err
+	// The provider may block on master discovery without watching its context.
+	type loaded struct {
+		clusterContext *plugin_pb.ClusterContext
+		err            error
+	}
+	done := make(chan loaded, 1)
+	go func() {
+		clusterContext, err := r.clusterContextProvider(clusterCtx)
+		done <- loaded{clusterContext, err}
+	}()
+	var clusterContext *plugin_pb.ClusterContext
+	select {
+	case result := <-done:
+		if result.err != nil {
+			return nil, result.err
+		}
+		clusterContext = result.clusterContext
+	case <-clusterCtx.Done():
+		return nil, fmt.Errorf("load cluster context: %w", clusterCtx.Err())
 	}
 	if clusterContext == nil {
 		return nil, fmt.Errorf("cluster context provider returned nil")
@@ -1807,6 +1831,15 @@ func durationFromSeconds(seconds int32, defaultValue time.Duration) time.Duratio
 		return defaultValue
 	}
 	return time.Duration(seconds) * time.Second
+}
+
+// detectionInterval is runtime's detection interval, in seconds when it
+// sets them.
+func detectionInterval(runtime *plugin_pb.AdminRuntimeConfig) time.Duration {
+	if runtime.DetectionIntervalSeconds > 0 {
+		return time.Duration(runtime.DetectionIntervalSeconds) * time.Second
+	}
+	return durationFromMinutes(runtime.DetectionIntervalMinutes, defaultScheduledDetectionInterval)
 }
 
 func durationFromMinutes(minutes int32, defaultValue time.Duration) time.Duration {

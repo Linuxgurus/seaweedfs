@@ -33,6 +33,13 @@ func NewUser(userName string) iam.User {
 	return iam.User{UserName: &userName, Arn: &arn, Path: &path}
 }
 
+// NewAccessKeyNeverUsed builds the last-use record AWS returns for a key with no recorded use.
+// SeaweedFS does not track key usage, so every key is reported this way.
+func NewAccessKeyNeverUsed() iam.AccessKeyLastUsed {
+	notApplicable := "N/A"
+	return iam.AccessKeyLastUsed{ServiceName: &notApplicable, Region: &notApplicable}
+}
+
 // GenerateRandomString generates a cryptographically secure random string.
 // Uses crypto/rand for security-sensitive credential generation.
 func GenerateRandomString(length int, charset string) (string, error) {
@@ -156,6 +163,7 @@ var baseS3ActionMap = map[string]string{
 	// resolved request action.
 	"ListBucketMultipartUploads": s3_constants.ACTION_LIST_MULTIPART_UPLOADS,
 	"ListMultipartUploadParts":   s3_constants.ACTION_LIST_PARTS,
+	"GetIncompleteUpload":        s3_constants.ACTION_GET_INCOMPLETE_UPLOAD,
 	// Retention and legal hold operations
 	"GetObjectRetention":        s3_constants.ACTION_GET_OBJECT_RETENTION,
 	"PutObjectRetention":        s3_constants.ACTION_PUT_OBJECT_RETENTION,
@@ -230,6 +238,8 @@ func MapToIdentitiesAction(action string) string {
 		return "ListBucketMultipartUploads"
 	case s3_constants.ACTION_LIST_PARTS:
 		return "ListMultipartUploadParts"
+	case s3_constants.ACTION_GET_INCOMPLETE_UPLOAD:
+		return "GetIncompleteUpload"
 	default:
 		return ""
 	}

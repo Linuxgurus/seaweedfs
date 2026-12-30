@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/s3"
@@ -17,7 +16,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/cors"
@@ -25,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -37,14 +36,16 @@ type BucketConfig struct {
 	Versioning       string // "Enabled", "Suspended", or ""
 	Ownership        string
 	OwnershipDeleted bool // DeleteBucketOwnershipControls removed it; GET reports none
-	ACL              []byte
-	Owner            string
-	IdentityId       string // identity that created the bucket
-	Crtime           int64  // bucket creation time, unix seconds
-	IsPublicRead     bool   // Cached flag to avoid JSON parsing on every request
-	CORS             *cors.CORSConfiguration
-	ObjectLockConfig *ObjectLockConfiguration      // Cached parsed Object Lock configuration
-	BucketPolicy     *policy_engine.PolicyDocument // Cached bucket policy for performance
+	// DefaultStorageClass is set by PutBucketDefaultStorageClass; "" means STANDARD.
+	DefaultStorageClass string
+	ACL                 []byte
+	Owner               string
+	IdentityId          string // identity that created the bucket
+	Crtime              int64  // bucket creation time, unix seconds
+	IsPublicRead        bool   // Cached flag to avoid JSON parsing on every request
+	CORS                *cors.CORSConfiguration
+	ObjectLockConfig    *ObjectLockConfiguration      // Cached parsed Object Lock configuration
+	BucketPolicy        *policy_engine.PolicyDocument // Cached bucket policy for performance
 	// LifecycleTTL answers "what volume TTL should this PutObject get?"
 	// using only fast-path-safe predicates (prefix + size; tags excluded
 	// because they're mutable post-PUT). nil = no TTL applies (fast path
@@ -63,139 +64,10 @@ type BucketConfig struct {
 	KMSKeyCache                *BucketKMSCache                // Per-bucket KMS key cache for SSE-KMS operations
 	LastModified               time.Time
 	PublicAccessBlock          *PublicAccessBlockConfiguration
-}
-
-// BucketKMSCache represents per-bucket KMS key caching for SSE-KMS operations
-// This provides better isolation and automatic cleanup compared to global caching
-type BucketKMSCache struct {
-	cache   map[string]*BucketKMSCacheEntry // Key: contextHash, Value: cached data key
-	mutex   sync.RWMutex
-	bucket  string        // Bucket name for logging/debugging
-	lastTTL time.Duration // TTL used for cache entries (typically 1 hour)
-}
-
-// BucketKMSCacheEntry represents a single cached KMS data key
-type BucketKMSCacheEntry struct {
-	DataKey     interface{} // Could be *kms.GenerateDataKeyResponse or similar
-	ExpiresAt   time.Time
-	KeyID       string
-	ContextHash string // Hash of encryption context for cache validation
-}
-
-// NewBucketKMSCache creates a new per-bucket KMS key cache
-func NewBucketKMSCache(bucketName string, ttl time.Duration) *BucketKMSCache {
-	return &BucketKMSCache{
-		cache:   make(map[string]*BucketKMSCacheEntry),
-		bucket:  bucketName,
-		lastTTL: ttl,
-	}
-}
-
-// Get retrieves a cached KMS data key if it exists and hasn't expired
-func (bkc *BucketKMSCache) Get(contextHash string) (*BucketKMSCacheEntry, bool) {
-	if bkc == nil {
-		return nil, false
-	}
-
-	bkc.mutex.RLock()
-	defer bkc.mutex.RUnlock()
-
-	entry, exists := bkc.cache[contextHash]
-	if !exists {
-		return nil, false
-	}
-
-	// Check if entry has expired
-	if time.Now().After(entry.ExpiresAt) {
-		return nil, false
-	}
-
-	return entry, true
-}
-
-// Set stores a KMS data key in the cache
-func (bkc *BucketKMSCache) Set(contextHash, keyID string, dataKey interface{}, ttl time.Duration) {
-	if bkc == nil {
-		return
-	}
-
-	bkc.mutex.Lock()
-	defer bkc.mutex.Unlock()
-
-	bkc.cache[contextHash] = &BucketKMSCacheEntry{
-		DataKey:     dataKey,
-		ExpiresAt:   time.Now().Add(ttl),
-		KeyID:       keyID,
-		ContextHash: contextHash,
-	}
-	bkc.lastTTL = ttl
-}
-
-// CleanupExpired removes expired entries from the cache
-func (bkc *BucketKMSCache) CleanupExpired() int {
-	if bkc == nil {
-		return 0
-	}
-
-	bkc.mutex.Lock()
-	defer bkc.mutex.Unlock()
-
-	now := time.Now()
-	expiredCount := 0
-
-	for key, entry := range bkc.cache {
-		if now.After(entry.ExpiresAt) {
-			// Clear sensitive data before removing from cache
-			bkc.clearSensitiveData(entry)
-			delete(bkc.cache, key)
-			expiredCount++
-		}
-	}
-
-	return expiredCount
-}
-
-// Size returns the current number of cached entries
-func (bkc *BucketKMSCache) Size() int {
-	if bkc == nil {
-		return 0
-	}
-
-	bkc.mutex.RLock()
-	defer bkc.mutex.RUnlock()
-
-	return len(bkc.cache)
-}
-
-// clearSensitiveData securely clears sensitive data from a cache entry
-func (bkc *BucketKMSCache) clearSensitiveData(entry *BucketKMSCacheEntry) {
-	if dataKeyResp, ok := entry.DataKey.(*kms.GenerateDataKeyResponse); ok {
-		// Zero out the plaintext data key to prevent it from lingering in memory
-		if dataKeyResp.Plaintext != nil {
-			for i := range dataKeyResp.Plaintext {
-				dataKeyResp.Plaintext[i] = 0
-			}
-			dataKeyResp.Plaintext = nil
-		}
-	}
-}
-
-// Clear clears all cached KMS entries, securely zeroing sensitive data first
-func (bkc *BucketKMSCache) Clear() {
-	if bkc == nil {
-		return
-	}
-
-	bkc.mutex.Lock()
-	defer bkc.mutex.Unlock()
-
-	// Clear sensitive data from all entries before deletion
-	for _, entry := range bkc.cache {
-		bkc.clearSensitiveData(entry)
-	}
-
-	// Clear the cache map
-	bkc.cache = make(map[string]*BucketKMSCacheEntry)
+	// NotificationXML is the stored notification configuration as served by
+	// GetBucketNotificationConfiguration; Notification is its parsed form.
+	NotificationXML []byte
+	Notification    *s3notification.Configuration
 }
 
 // bucketCacheCapacity bounds the per-bucket caches (bucket config cache,
@@ -434,6 +306,7 @@ func (s3a *S3ApiServer) newBucketConfigFromEntry(bucket string, entry *filer_pb.
 			config.Ownership = string(ownership)
 		}
 		config.OwnershipDeleted = len(entry.Extended[s3_constants.ExtOwnershipDeletedKey]) > 0
+		config.DefaultStorageClass = string(entry.Extended[s3_constants.ExtDefaultStorageClassKey])
 		config.PublicAccessBlock = storedPublicAccessBlock(bucket, entry.Extended)
 		if acl, exists := entry.Extended[s3_constants.ExtAmzAclKey]; exists {
 			config.ACL = acl
@@ -455,6 +328,15 @@ func (s3a *S3ApiServer) newBucketConfigFromEntry(bucket string, entry *filer_pb.
 		if lifecycleXML, exists := entry.Extended[bucketLifecycleConfigurationXMLKey]; exists && len(lifecycleXML) > 0 {
 			config.LifecycleXML = lifecycleXML
 			config.LifecycleTransitionMinSize = string(entry.Extended[bucketLifecycleTransitionMinimumObjectSizeKey])
+		}
+
+		if notificationXML := entry.Extended[s3_constants.ExtNotificationConfigurationKey]; len(notificationXML) > 0 {
+			config.NotificationXML = notificationXML
+			if parsed, err := s3notification.ParseConfiguration(notificationXML); err == nil {
+				config.Notification = parsed
+			} else {
+				glog.V(1).Infof("newBucketConfigFromEntry: bucket %s notification xml parse: %v", bucket, err)
+			}
 		}
 
 		// The lifecycle TTL fast path is opt-in per bucket: a volume TTL
@@ -582,6 +464,7 @@ func applyBucketConfigToExtended(config *BucketConfig, ext map[string][]byte) er
 	}
 	setOrDelete(s3_constants.ExtVersioningKey, []byte(config.Versioning))
 	setOrDelete(s3_constants.ExtOwnershipKey, []byte(config.Ownership))
+	setOrDelete(s3_constants.ExtDefaultStorageClassKey, []byte(config.DefaultStorageClass))
 	if config.OwnershipDeleted && config.Ownership == "" {
 		ext[s3_constants.ExtOwnershipDeletedKey] = []byte("true")
 	} else {
@@ -599,6 +482,7 @@ func applyBucketConfigToExtended(config *BucketConfig, ext map[string][]byte) er
 	setOrDelete(s3_constants.ExtAmzAclKey, config.ACL)
 	setOrDelete(s3_constants.ExtAmzOwnerKey, []byte(config.Owner))
 	setOrDelete(bucketLifecycleConfigurationXMLKey, config.LifecycleXML)
+	setOrDelete(s3_constants.ExtNotificationConfigurationKey, config.NotificationXML)
 	if len(config.LifecycleXML) > 0 && config.LifecycleTransitionMinSize != "" {
 		ext[bucketLifecycleTransitionMinimumObjectSizeKey] = []byte(config.LifecycleTransitionMinSize)
 	} else {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,8 +21,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
-	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -99,13 +98,13 @@ func compactTopicPartition(filerClient filer_pb.FilerClient, t topic.Topic, time
 
 func compactTopicPartitionDir(filerClient filer_pb.FilerClient, topicName, partitionDir string, timeAgo time.Duration, recordType *schema_pb.RecordType, preference *operation.StoragePreference) error {
 	// read all existing parquet files
-	minTsNs, maxTsNs, err := readAllParquetFiles(filerClient, partitionDir)
+	maxTsNs, compacted, err := readAllParquetFiles(filerClient, partitionDir)
 	if err != nil {
 		return err
 	}
 
 	// read all log files
-	logFiles, err := readAllLogFiles(filerClient, partitionDir, timeAgo, minTsNs, maxTsNs)
+	logFiles, err := readAllLogFiles(filerClient, partitionDir, timeAgo, maxTsNs, compacted)
 	if err != nil {
 		return err
 	}
@@ -115,6 +114,13 @@ func compactTopicPartitionDir(filerClient filer_pb.FilerClient, topicName, parti
 
 	// divide log files into groups of 128MB
 	logFileGroups := groupFilesBySize(logFiles, 128*1024*1024)
+
+	// readers place each row by its offset, so every file keeps the column
+	if !slices.ContainsFunc(recordType.Fields, func(field *schema_pb.Field) bool { return field.Name == SW_COLUMN_NAME_OFFSET }) {
+		recordType = schema.NewRecordTypeBuilder(proto.Clone(recordType).(*schema_pb.RecordType)).
+			WithField(SW_COLUMN_NAME_OFFSET, schema.TypeInt64).
+			RecordTypeEnd()
+	}
 
 	// write to parquet file
 	parquetLevels, err := schema.ToParquetLevels(recordType)
@@ -138,11 +144,13 @@ func compactTopicPartitionDir(filerClient filer_pb.FilerClient, topicName, parti
 	return nil
 }
 
+// groupFilesBySize also keeps files that record no offsets apart from those that do,
+// as a parquet file keeps its rows' offsets only when every source records them.
 func groupFilesBySize(logFiles []*filer_pb.Entry, maxGroupSize int64) (logFileGroups [][]*filer_pb.Entry) {
 	var logFileGroup []*filer_pb.Entry
 	var groupSize int64
 	for _, logFile := range logFiles {
-		if groupSize+int64(logFile.Attributes.FileSize) > maxGroupSize {
+		if len(logFileGroup) > 0 && (groupSize+int64(logFile.Attributes.FileSize) > maxGroupSize || recordsOffsetRange(logFile) != recordsOffsetRange(logFileGroup[0])) {
 			logFileGroups = append(logFileGroups, logFileGroup)
 			logFileGroup = nil
 			groupSize = 0
@@ -156,7 +164,10 @@ func groupFilesBySize(logFiles []*filer_pb.Entry, maxGroupSize int64) (logFileGr
 	return
 }
 
-func readAllLogFiles(filerClient filer_pb.FilerClient, partitionDir string, timeAgo time.Duration, minTsNs, maxTsNs int64) (logFiles []*filer_pb.Entry, err error) {
+// readAllLogFiles lists the log files no parquet file holds yet. A compacted file is
+// known by name from the parquet sources; a log file named by its start second only
+// is also taken as compacted when that second is not after the newest parquet row.
+func readAllLogFiles(filerClient filer_pb.FilerClient, partitionDir string, timeAgo time.Duration, maxTsNs int64, compacted map[string]bool) (logFiles []*filer_pb.Entry, err error) {
 	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, util.FullPath(partitionDir), "", func(entry *filer_pb.Entry, isLast bool) error {
 		if strings.HasSuffix(entry.Name, ".parquet") {
 			return nil
@@ -164,12 +175,15 @@ func readAllLogFiles(filerClient filer_pb.FilerClient, partitionDir string, time
 		if entry.Attributes.Crtime > time.Now().Unix()-int64(timeAgo/time.Second) {
 			return nil
 		}
-		logTime, err := time.Parse(topic.TIME_FORMAT, entry.Name)
+		logTime, err := topic.ParseLogFileTime(entry.Name)
 		if err != nil {
 			// glog.Warningf("parse log time %s: %v", entry.Name, err)
 			return nil
 		}
-		if maxTsNs > 0 && logTime.UnixNano() <= maxTsNs {
+		if compacted[entry.Name] {
+			return nil
+		}
+		if entry.Name == topic.LogFileTimePrefix(entry.Name) && maxTsNs > 0 && logTime.UnixNano() <= maxTsNs {
 			return nil
 		}
 		logFiles = append(logFiles, entry)
@@ -178,7 +192,10 @@ func readAllLogFiles(filerClient filer_pb.FilerClient, partitionDir string, time
 	return
 }
 
-func readAllParquetFiles(filerClient filer_pb.FilerClient, partitionDir string) (minTsNs, maxTsNs int64, err error) {
+// readAllParquetFiles reports the newest row any parquet file holds and the log
+// files the parquet files were made from.
+func readAllParquetFiles(filerClient filer_pb.FilerClient, partitionDir string) (maxTsNs int64, compacted map[string]bool, err error) {
+	compacted = make(map[string]bool)
 	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, util.FullPath(partitionDir), "", func(entry *filer_pb.Entry, isLast bool) error {
 		if !strings.HasSuffix(entry.Name, ".parquet") {
 			return nil
@@ -186,15 +203,11 @@ func readAllParquetFiles(filerClient filer_pb.FilerClient, partitionDir string) 
 		if len(entry.Extended) == 0 {
 			return nil
 		}
-
-		// read min ts
-		minTsBytes := entry.Extended[mq.ExtendedAttrTimestampMin]
-		if len(minTsBytes) != 8 {
-			return nil
-		}
-		minTs := int64(binary.BigEndian.Uint64(minTsBytes))
-		if minTsNs == 0 || minTs < minTsNs {
-			minTsNs = minTs
+		var sources []string
+		if json.Unmarshal(entry.Extended[mq.ExtendedAttrSources], &sources) == nil {
+			for _, source := range sources {
+				compacted[source] = true
+			}
 		}
 
 		// read max ts
@@ -260,39 +273,30 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 	rowBuilder := parquet.NewRowBuilder(parquetSchema)
 
 	var startTsNs, stopTsNs int64
-	var minOffset, maxOffset int64
-	var hasOffsets bool
+	minOffset, maxOffset, hasOffsets := sourcesOffsetRange(logFileGroups)
 	isSchemaless := isSchemalessRecordType(recordType)
 
-	for _, logFile := range logFileGroups {
+	// offset reads deliver a file's rows as stored, and names sort out of offset order under clock skew
+	sources := slices.Clone(logFileGroups)
+	sortByOffset(sources)
+	for _, logFile := range sources {
 		var rows []parquet.Row
-		if err := iterateLogEntries(filerClient, logFile, func(entry *filer_pb.LogEntry) error {
+		if err := IterateLogEntries(filerClient, logFile, func(entry *filer_pb.LogEntry) error {
 
 			// Skip control entries without actual data (same logic as read operations)
-			if isControlEntry(entry) {
+			if IsControlEntry(entry) {
+				return nil
+			}
+			// a schematized row has no column to hold a message without a value, so it is still left out
+			if !isSchemaless && len(entry.Data) == 0 {
 				return nil
 			}
 
-			if startTsNs == 0 {
+			// timestamps are not ordered across reloads, so take the extremes, not the ends
+			if startTsNs == 0 || entry.TsNs < startTsNs {
 				startTsNs = entry.TsNs
 			}
-			stopTsNs = entry.TsNs
-
-			// Track offset ranges for Kafka integration
-			if entry.Offset > 0 {
-				if !hasOffsets {
-					minOffset = entry.Offset
-					maxOffset = entry.Offset
-					hasOffsets = true
-				} else {
-					if entry.Offset < minOffset {
-						minOffset = entry.Offset
-					}
-					if entry.Offset > maxOffset {
-						maxOffset = entry.Offset
-					}
-				}
-			}
+			stopTsNs = max(stopTsNs, entry.TsNs)
 
 			// write to parquet file
 			rowBuilder.Reset()
@@ -317,9 +321,10 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 				if record.Fields == nil {
 					record.Fields = make(map[string]*schema_pb.Value)
 				}
+			}
 
-				// Add offset field to parquet records for native offset support
-				// ASSUMPTION: LogEntry.Offset field is populated by broker during message publishing
+			// an entry's offset is only real when its file records a range; otherwise the column stays null
+			if hasOffsets {
 				record.Fields[SW_COLUMN_NAME_OFFSET] = &schema_pb.Value{
 					Kind: &schema_pb.Value_Int64Value{
 						Int64Value: entry.Offset,
@@ -380,7 +385,8 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 	}
 
 	// write to parquet file to partitionDir
-	parquetFileName := fmt.Sprintf("%s.parquet", time.Unix(0, startTsNs).UTC().Format("2006-01-02-15-04-05"))
+	// log file names are unique, so groups that start in one second keep apart
+	parquetFileName := logFileGroups[0].Name + ".parquet"
 
 	// Collect source log file names and buffer_start metadata for deduplication
 	var sourceLogFiles []string
@@ -402,6 +408,24 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 
 	return nil
 
+}
+
+// sourcesOffsetRange is the offset range the source log files record, which may
+// start at offset 0; ok is false unless every source records its range.
+func sourcesOffsetRange(logFiles []*filer_pb.Entry) (minOffset, maxOffset int64, ok bool) {
+	var r mq.OffsetRange
+	for _, logFile := range logFiles {
+		if !recordsOffsetRange(logFile) {
+			return 0, 0, false
+		}
+		r.Add(logFile)
+	}
+	minOffset, highWaterMark := r.Bounds()
+	return minOffset, highWaterMark - 1, len(logFiles) > 0
+}
+
+func recordsOffsetRange(logFile *filer_pb.Entry) bool {
+	return len(logFile.Extended[mq.ExtendedAttrOffsetMin]) == 8 && len(logFile.Extended[mq.ExtendedAttrOffsetMax]) == 8
 }
 
 func saveParquetFileToPartitionDir(filerClient filer_pb.FilerClient, sourceFile *os.File, partitionDir, parquetFileName string, preference *operation.StoragePreference, startTsNs, stopTsNs int64, sourceLogFiles []string, earliestBufferStart int64, minOffset, maxOffset int64, hasOffsets bool) error {
@@ -438,7 +462,7 @@ func saveParquetFileToPartitionDir(filerClient filer_pb.FilerClient, sourceFile 
 	entry.Extended[mq.ExtendedAttrTimestampMax] = maxTsBytes
 
 	// Add offset range metadata for Kafka integration (same as regular log files)
-	if hasOffsets && minOffset > 0 && maxOffset >= minOffset {
+	if hasOffsets && maxOffset >= minOffset {
 		minOffsetBytes := make([]byte, 8)
 		binary.BigEndian.PutUint64(minOffsetBytes, uint64(minOffset))
 		entry.Extended[mq.ExtendedAttrOffsetMin] = minOffsetBytes
@@ -503,90 +527,36 @@ func saveParquetFileToPartitionDir(filerClient filer_pb.FilerClient, sourceFile 
 	return nil
 }
 
-func iterateLogEntries(filerClient filer_pb.FilerClient, logFile *filer_pb.Entry, eachLogEntryFn func(entry *filer_pb.LogEntry) error) error {
-	lookupFn := filer.LookupFn(filerClient)
-	_, err := eachFile(logFile, lookupFn, func(logEntry *filer_pb.LogEntry) (isDone bool, err error) {
-		if err := eachLogEntryFn(logEntry); err != nil {
-			return true, err
-		}
-		return false, nil
-	})
-	return err
-}
-
-func eachFile(entry *filer_pb.Entry, lookupFileIdFn func(ctx context.Context, fileId string) (targetUrls []string, err error), eachLogEntryFn log_buffer.EachLogEntryFuncType) (processedTsNs int64, err error) {
-	if len(entry.Content) > 0 {
+// IterateLogEntries reads every message of a log file, failing rather than
+// leaving out any it cannot read: compaction deletes the file afterwards, and
+// a query must not come up short.
+func IterateLogEntries(filerClient filer_pb.FilerClient, logFile *filer_pb.Entry, eachLogEntryFn func(entry *filer_pb.LogEntry) error) error {
+	if len(logFile.Content) > 0 {
 		// skip .offset files
-		return
+		return nil
 	}
-	var urlStrings []string
-	for _, chunk := range entry.Chunks {
-		if chunk.Size == 0 {
-			continue
-		}
+	for _, chunk := range logFile.Chunks {
 		if chunk.IsChunkManifest {
-			return
+			return fmt.Errorf("%s: unexpected chunk manifest", logFile.Name)
 		}
-		urlStrings, err = lookupFileIdFn(context.Background(), chunk.FileId)
-		if err != nil {
-			err = fmt.Errorf("lookup %s: %v", chunk.FileId, err)
-			return
-		}
-		if len(urlStrings) == 0 {
-			err = fmt.Errorf("no url found for %s", chunk.FileId)
-			return
-		}
-
-		// try one of the urlString until util.Get(urlString) succeeds
-		var processed bool
-		for _, urlString := range urlStrings {
-			var data []byte
-			if data, _, err = util_http.Get(urlString); err == nil {
-				processed = true
-				if processedTsNs, err = eachChunk(data, eachLogEntryFn); err != nil {
-					return
-				}
-				break
+	}
+	iter := filer.NewLogFileIterator(filer.NewFilerChunkLocator(filerClient), logFile.Name, logFile.Chunks, 0, 0)
+	defer iter.Close()
+	for {
+		logEntry, err := iter.Next()
+		if err == io.EOF {
+			if iter.Skipped() {
+				return fmt.Errorf("%s could not be read to its end", logFile.Name)
 			}
+			return nil
 		}
-		if !processed {
-			err = fmt.Errorf("no data processed for %s %s", entry.Name, chunk.FileId)
-			return
+		if err != nil {
+			return err
 		}
-
+		if err := eachLogEntryFn(logEntry); err != nil {
+			return err
+		}
 	}
-	return
-}
-
-func eachChunk(buf []byte, eachLogEntryFn log_buffer.EachLogEntryFuncType) (processedTsNs int64, err error) {
-	for pos := 0; pos+4 < len(buf); {
-
-		size := util.BytesToUint32(buf[pos : pos+4])
-		if pos+4+int(size) > len(buf) {
-			err = fmt.Errorf("reach each log chunk: read [%d,%d) from [0,%d)", pos, pos+int(size)+4, len(buf))
-			return
-		}
-		entryData := buf[pos+4 : pos+4+int(size)]
-
-		logEntry := &filer_pb.LogEntry{}
-		if err = proto.Unmarshal(entryData, logEntry); err != nil {
-			pos += 4 + int(size)
-			err = fmt.Errorf("unexpected unmarshal mq_pb.Message: %w", err)
-			return
-		}
-
-		if _, err = eachLogEntryFn(logEntry); err != nil {
-			err = fmt.Errorf("process log entry %v: %w", logEntry, err)
-			return
-		}
-
-		processedTsNs = logEntry.TsNs
-
-		pos += 4 + int(size)
-
-	}
-
-	return
 }
 
 // getBufferStartFromLogFile extracts the buffer_start index from log file extended metadata

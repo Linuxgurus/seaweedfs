@@ -15,7 +15,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
-	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 type LogFileEntry struct {
@@ -147,7 +146,7 @@ func PersistedLogScanStartTsNs(t time.Time) int64 {
 	return persistedLogScanStart(t).Truncate(time.Minute).UnixNano()
 }
 
-func (f *Filer) collectPersistedLogBuffer(startPosition log_buffer.MessagePosition, stopTsNs int64) (v *OrderedLogVisitor, err error) {
+func (f *Filer) collectPersistedLogBuffer(ctx context.Context, startPosition log_buffer.MessagePosition, stopTsNs int64) (v *OrderedLogVisitor, err error) {
 
 	if stopTsNs != 0 && startPosition.Time.UnixNano() > stopTsNs {
 		return nil, io.EOF
@@ -156,12 +155,12 @@ func (f *Filer) collectPersistedLogBuffer(startPosition log_buffer.MessagePositi
 	scanFrom := persistedLogScanStart(startPosition.Time)
 	startDate := fmt.Sprintf("%04d-%02d-%02d", scanFrom.Year(), scanFrom.Month(), scanFrom.Day())
 
-	dayEntries, _, listDayErr := f.ListDirectoryEntries(context.Background(), SystemLogDir, startDate, true, math.MaxInt32, "", "", "")
+	dayEntries, listDayErr := f.listLogDir(ctx, SystemLogDir, startDate, true)
 	if listDayErr != nil {
 		return nil, fmt.Errorf("fail to list log by day: %w", listDayErr)
 	}
 
-	return NewOrderedLogVisitor(f, startPosition, stopTsNs, dayEntries)
+	return NewOrderedLogVisitor(ctx, f, startPosition, stopTsNs, dayEntries)
 
 }
 
@@ -183,7 +182,7 @@ func (f *Filer) CollectLogFileRefs(ctx context.Context, startPosition log_buffer
 		stopHourMinute = fmt.Sprintf("%02d-%02d", stopTime.Hour(), stopTime.Minute())
 	}
 
-	dayEntries, _, listDayErr := f.ListDirectoryEntries(ctx, SystemLogDir, startDate, true, math.MaxInt32, "", "", "")
+	dayEntries, listDayErr := f.listLogDir(ctx, SystemLogDir, startDate, true)
 	if listDayErr != nil {
 		return nil, 0, fmt.Errorf("fail to list log by day: %w", listDayErr)
 	}
@@ -194,7 +193,7 @@ func (f *Filer) CollectLogFileRefs(ctx context.Context, startPosition log_buffer
 		}
 
 		listFrom, inclusive := f.logDayListStart(dayEntry.Name(), startDate, startHourMinute)
-		hourMinuteEntries, _, listErr := f.ListDirectoryEntries(ctx, util.NewFullPath(SystemLogDir, dayEntry.Name()), listFrom, inclusive, math.MaxInt32, "", "", "")
+		hourMinuteEntries, listErr := f.listLogDir(ctx, util.NewFullPath(SystemLogDir, dayEntry.Name()), listFrom, inclusive)
 		if listErr != nil {
 			return nil, 0, fmt.Errorf("fail to list log %s: %w", dayEntry.Name(), listErr)
 		}
@@ -215,7 +214,7 @@ func (f *Filer) CollectLogFileRefs(ctx context.Context, startPosition log_buffer
 				continue
 			}
 			filerId := getFilerId(hmEntry.Name())
-			if filerId == "" {
+			if filerId == "" || f.skipsLogFile(ctx, filerId, t.UnixNano()) {
 				continue
 			}
 
@@ -248,6 +247,38 @@ func clampLogRefsCursor(lastTsNs, startTsNs int64) int64 {
 		return startTsNs
 	}
 	return lastTsNs
+}
+
+// listLogDir lists a metadata log directory from startFileName. Under
+// WithPeerLogFiles the files of peers with their own store are merged in by
+// name, as one shared store lists the same file on every filer using it.
+func (f *Filer) listLogDir(ctx context.Context, dir util.FullPath, startFileName string, inclusive bool) ([]*Entry, error) {
+	entries, _, err := f.ListDirectoryEntries(ctx, dir, startFileName, inclusive, math.MaxInt32, "", "", "")
+	if err != nil || !readsPeerLogFiles(ctx) || f.MetaAggregator == nil {
+		return entries, err
+	}
+	names := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		names[entry.Name()] = true
+	}
+	peerEntries, err := f.MetaAggregator.listPeerLogDir(ctx, dir, startFileName, inclusive)
+	if err != nil {
+		return nil, err
+	}
+	merged := false
+	for _, entry := range peerEntries {
+		name := entry.Name()
+		if names[name] || name < startFileName || (name == startFileName && !inclusive) {
+			continue
+		}
+		names[name] = true
+		entries = append(entries, entry)
+		merged = true
+	}
+	if merged {
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	}
+	return entries, nil
 }
 
 func (f *Filer) HasPersistedLogFiles(startPosition log_buffer.MessagePosition) (bool, error) {
@@ -296,7 +327,7 @@ type OrderedLogVisitor struct {
 	logFileEntryCollector *LogFileEntryCollector
 }
 
-func NewOrderedLogVisitor(f *Filer, startPosition log_buffer.MessagePosition, stopTsNs int64, dayEntries []*Entry) (*OrderedLogVisitor, error) {
+func NewOrderedLogVisitor(ctx context.Context, f *Filer, startPosition log_buffer.MessagePosition, stopTsNs int64, dayEntries []*Entry) (*OrderedLogVisitor, error) {
 
 	perFilerQueueMap := make(map[string]*LogFileQueueIterator)
 	// initialize the priority queue
@@ -306,7 +337,7 @@ func NewOrderedLogVisitor(f *Filer, startPosition log_buffer.MessagePosition, st
 	t := &OrderedLogVisitor{
 		perFilerIteratorMap:   perFilerQueueMap,
 		pq:                    pq,
-		logFileEntryCollector: NewLogFileEntryCollector(f, startPosition, stopTsNs, dayEntries),
+		logFileEntryCollector: NewLogFileEntryCollector(ctx, f, startPosition, stopTsNs, dayEntries),
 	}
 	if err := t.logFileEntryCollector.collectMore(t); err != nil && err != io.EOF {
 		return nil, err
@@ -356,6 +387,16 @@ func getFilerId(name string) string {
 	return name[idx+1:]
 }
 
+// skipsLogFile reports whether a read under WithOwnLogFiles leaves a log file
+// out: one another filer wrote to a store this filer shares with a peer. Files
+// named before this process started stay: an earlier run may have written them.
+func (f *Filer) skipsLogFile(ctx context.Context, filerId string, fileTsNs int64) bool {
+	if !readsOwnLogFiles(ctx) || f.MetaAggregator == nil || !f.MetaAggregator.storeShared.Load() {
+		return false
+	}
+	return fileTsNs >= f.startedTsNs && filerId != fmt.Sprintf("%08x", f.UniqueFilerId)
+}
+
 // logDayListStart returns where a pass lists the log directory of day from.
 // On the scan's start day the files before its start minute are skipped
 // anyway, so listing from that minute keeps a pass from reading the whole
@@ -374,6 +415,7 @@ func (f *Filer) logDayListStart(day, startDate, startHourMinute string) (startFi
 // ----------
 
 type LogFileEntryCollector struct {
+	ctx             context.Context
 	f               *Filer
 	startTsNs       int64
 	stopTsNs        int64
@@ -384,7 +426,7 @@ type LogFileEntryCollector struct {
 	stopHourMinute  string
 }
 
-func NewLogFileEntryCollector(f *Filer, startPosition log_buffer.MessagePosition, stopTsNs int64, dayEntries []*Entry) *LogFileEntryCollector {
+func NewLogFileEntryCollector(ctx context.Context, f *Filer, startPosition log_buffer.MessagePosition, stopTsNs int64, dayEntries []*Entry) *LogFileEntryCollector {
 	dayEntryQueue := util.NewQueue[*Entry]()
 	for _, dayEntry := range dayEntries {
 		dayEntryQueue.Enqueue(dayEntry)
@@ -402,6 +444,7 @@ func NewLogFileEntryCollector(f *Filer, startPosition log_buffer.MessagePosition
 	}
 
 	return &LogFileEntryCollector{
+		ctx:             ctx,
 		f:               f,
 		startTsNs:       startPosition.Time.UnixNano(),
 		stopTsNs:        stopTsNs,
@@ -426,11 +469,12 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 	}
 
 	listFrom, inclusive := c.f.logDayListStart(dayEntry.Name(), c.startDate, c.startHourMinute)
-	hourMinuteEntries, _, listHourMinuteErr := c.f.ListDirectoryEntries(context.Background(), util.NewFullPath(SystemLogDir, dayEntry.Name()), listFrom, inclusive, math.MaxInt32, "", "", "")
+	hourMinuteEntries, listHourMinuteErr := c.f.listLogDir(c.ctx, util.NewFullPath(SystemLogDir, dayEntry.Name()), listFrom, inclusive)
 	if listHourMinuteErr != nil {
 		return fmt.Errorf("fail to list log %s by day: %v", dayEntry.Name(), listHourMinuteErr)
 	}
 	freshFilerIds := make(map[string]string)
+	queued := false
 	for _, hourMinuteEntry := range hourMinuteEntries {
 		// println("checking hh-mm", hourMinuteEntry.FullPath)
 		hourMinute := util.FileNameBase(hourMinuteEntry.Name())
@@ -457,16 +501,23 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 			glog.Warningf("Invalid log file name format: %s", hourMinuteEntry.Name())
 			continue // Skip files with invalid format
 		}
+		if c.f.skipsLogFile(c.ctx, filerId, t.UnixNano()) {
+			continue
+		}
 		iter, found := v.perFilerIteratorMap[filerId]
 		if !found {
 			iter = newLogFileQueueIterator(c.f.MasterClient, c.f.persistedLogCache, util.NewQueue[*LogFileEntry](), c.startTsNs, c.stopTsNs)
 			v.perFilerIteratorMap[filerId] = iter
+			freshFilerIds[filerId] = hourMinuteEntry.Name()
+		} else if iter.drained {
+			iter.drained = false
 			freshFilerIds[filerId] = hourMinuteEntry.Name()
 		}
 		iter.q.Enqueue(&LogFileEntry{
 			TsNs:      t.UnixNano(),
 			FileEntry: hourMinuteEntry,
 		})
+		queued = true
 	}
 
 	// fill the pq with the next log entry if it is a new filer
@@ -491,6 +542,11 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 		}
 	}
 
+	if !queued {
+		// A day that queues nothing, such as one holding only files a local
+		// read skips, must not end the read before the days after it.
+		return c.collectMore(v)
+	}
 	return nil
 }
 
@@ -498,20 +554,23 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 
 type LogFileQueueIterator struct {
 	q                   *util.Queue[*LogFileEntry]
-	masterClient        *wdclient.MasterClient
+	locator             LogChunkLocator
 	cache               *persistedLogCache
 	startTsNs           int64
 	stopTsNs            int64
 	currentFileIterator *LogFileIterator
+	// drained is set once getNext ran out of queued files: the iterator has
+	// left the visitor's queue, and files queued after that must put it back.
+	drained bool
 }
 
-func newLogFileQueueIterator(masterClient *wdclient.MasterClient, cache *persistedLogCache, q *util.Queue[*LogFileEntry], startTsNs, stopTsNs int64) *LogFileQueueIterator {
+func newLogFileQueueIterator(locator LogChunkLocator, cache *persistedLogCache, q *util.Queue[*LogFileEntry], startTsNs, stopTsNs int64) *LogFileQueueIterator {
 	return &LogFileQueueIterator{
-		q:            q,
-		masterClient: masterClient,
-		cache:        cache,
-		startTsNs:    startTsNs,
-		stopTsNs:     stopTsNs,
+		q:         q,
+		locator:   locator,
+		cache:     cache,
+		startTsNs: startTsNs,
+		stopTsNs:  stopTsNs,
 	}
 }
 
@@ -532,7 +591,7 @@ func (iter *LogFileQueueIterator) Close() {
 func (iter *LogFileQueueIterator) getNext(v *OrderedLogVisitor) (logEntry *filer_pb.LogEntry, err error) {
 	for {
 		if iter.currentFileIterator != nil {
-			logEntry, err = iter.currentFileIterator.getNext()
+			logEntry, err = iter.currentFileIterator.Next()
 			if err == nil {
 				return logEntry, nil
 			}
@@ -540,12 +599,7 @@ func (iter *LogFileQueueIterator) getNext(v *OrderedLogVisitor) (logEntry *filer
 			// unreadable. Close it on every path so the reader is not left alive
 			// until GC; only a genuine read error is propagated.
 			readErr := err
-			switch {
-			case readErr == io.EOF:
-				readErr = nil
-			case isChunkNotFoundError(readErr):
-				// Volume or chunk was deleted, skip the rest of this log file
-				glog.Warningf("skipping rest of %s: %v", iter.currentFileIterator.filePath, readErr)
+			if readErr == io.EOF {
 				readErr = nil
 			}
 			if closeErr := iter.currentFileIterator.Close(); closeErr != nil {
@@ -559,6 +613,7 @@ func (iter *LogFileQueueIterator) getNext(v *OrderedLogVisitor) (logEntry *filer
 
 		// advance to the next file
 		if iter.q.Len() == 0 {
+			iter.drained = true
 			return nil, io.EOF
 		}
 		t := iter.q.Dequeue()
@@ -577,152 +632,6 @@ func (iter *LogFileQueueIterator) getNext(v *OrderedLogVisitor) (logEntry *filer
 		if !logFileMayContainAfter(t.TsNs, iter.startTsNs) {
 			continue
 		}
-		iter.currentFileIterator = newLogFileIterator(iter.masterClient, iter.cache, t.FileEntry, iter.startTsNs, iter.stopTsNs)
-	}
-}
-
-// ----------
-
-type LogFileIterator struct {
-	// cached mode: each immutable chunk is decoded once and shared read-only
-	// across subscribers via the persisted-log cache.
-	masterClient *wdclient.MasterClient
-	cache        *persistedLogCache
-	chunks       []*filer_pb.FileChunk
-	chunkIdx     int
-	cur          []*filer_pb.LogEntry
-	curPos       int
-	lastTsNs     int64
-	// streaming mode: the whole file as one byte stream, the fallback when a
-	// chunk does not decode standalone (records spanning chunk boundaries).
-	r         io.Reader
-	sizeBuf   []byte
-	startTsNs int64
-	stopTsNs  int64
-	filePath  string
-}
-
-// swapped in tests
-var loadLogFileEntriesFn = loadLogFileEntries
-var newLogFileStreamReader = func(masterClient *wdclient.MasterClient, chunks []*filer_pb.FileChunk) io.Reader {
-	return NewChunkStreamReaderFromFiler(context.Background(), masterClient, chunks)
-}
-
-func newLogFileIterator(masterClient *wdclient.MasterClient, cache *persistedLogCache, fileEntry *Entry, startTsNs, stopTsNs int64) *LogFileIterator {
-	iter := &LogFileIterator{
-		masterClient: masterClient,
-		cache:        cache,
-		// sort a copy, leaving the listed entry's chunk order alone
-		chunks:    append([]*filer_pb.FileChunk(nil), fileEntry.GetChunks()...),
-		startTsNs: startTsNs,
-		stopTsNs:  stopTsNs,
-		filePath:  string(fileEntry.FullPath),
-	}
-	sort.SliceStable(iter.chunks, func(i, j int) bool {
-		return iter.chunks[i].Offset < iter.chunks[j].Offset
-	})
-	if cache == nil {
-		iter.startStreaming()
-	}
-	return iter
-}
-
-// startStreaming switches to the byte-stream fallback, resuming after the last
-// yielded entry.
-func (iter *LogFileIterator) startStreaming() {
-	if iter.lastTsNs > iter.startTsNs {
-		iter.startTsNs = iter.lastTsNs
-	}
-	iter.r = newLogFileStreamReader(iter.masterClient, iter.chunks)
-	iter.sizeBuf = make([]byte, 4)
-	iter.cur, iter.curPos = nil, 0
-}
-
-func (iter *LogFileIterator) Close() error {
-	if r, ok := iter.r.(io.Closer); ok {
-		return r.Close()
-	}
-	return nil
-}
-
-// getNext will return io.EOF when done
-func (iter *LogFileIterator) getNext() (logEntry *filer_pb.LogEntry, err error) {
-	if iter.r == nil {
-		return iter.getNextCached()
-	}
-	var n int
-	for {
-		n, err = iter.r.Read(iter.sizeBuf)
-		if err != nil {
-			return
-		}
-		if n != 4 {
-			return nil, fmt.Errorf("size %d bytes, expected 4 bytes", n)
-		}
-		size := util.BytesToUint32(iter.sizeBuf)
-		if size > maxLogEntrySize {
-			return nil, fmt.Errorf("%s entry size %d exceeds %d", iter.filePath, size, maxLogEntrySize)
-		}
-		entryData := make([]byte, size)
-		n, err = iter.r.Read(entryData)
-		if err != nil {
-			return
-		}
-		if n != int(size) {
-			return nil, fmt.Errorf("entry data %d bytes, expected %d bytes", n, size)
-		}
-		logEntry = &filer_pb.LogEntry{}
-		if err = logEntry.UnmarshalVT(entryData); err != nil {
-			return
-		}
-		if logEntry.TsNs <= iter.startTsNs {
-			continue
-		}
-		if iter.stopTsNs != 0 && logEntry.TsNs > iter.stopTsNs {
-			return nil, io.EOF
-		}
-		return
-	}
-}
-
-// getNextCached yields from shared per-chunk decoded slices, loading chunks
-// lazily and in order.
-func (iter *LogFileIterator) getNextCached() (logEntry *filer_pb.LogEntry, err error) {
-	for {
-		for iter.curPos < len(iter.cur) {
-			logEntry = iter.cur[iter.curPos]
-			iter.curPos++
-			if logEntry.TsNs <= iter.startTsNs {
-				continue
-			}
-			if iter.stopTsNs != 0 && logEntry.TsNs > iter.stopTsNs {
-				return nil, io.EOF
-			}
-			iter.lastTsNs = logEntry.TsNs
-			return logEntry, nil
-		}
-		if iter.chunkIdx >= len(iter.chunks) {
-			return nil, io.EOF
-		}
-		chunk := iter.chunks[iter.chunkIdx]
-		iter.chunkIdx++
-		// the flush upload time upper-bounds every record ts in the chunk; the
-		// margin tolerates a wall-clock retreat between stamping and upload
-		if chunk.ModifiedTsNs > 0 && chunk.ModifiedTsNs+int64(LogFlushInterval) <= iter.startTsNs {
-			continue
-		}
-		entries, loadErr := iter.cache.getOrLoad(chunk.GetFileIdString(), int64(chunk.Size), func() ([]*filer_pb.LogEntry, bool, error) {
-			return loadLogFileEntriesFn(iter.masterClient, chunk)
-		})
-		if loadErr != nil {
-			if errors.Is(loadErr, errLogChunkIncomplete) {
-				glog.V(1).Infof("log file %s chunk %s does not decode standalone, streaming the file", iter.filePath, chunk.GetFileIdString())
-				iter.startStreaming()
-				return iter.getNext()
-			}
-			return nil, loadErr
-		}
-		iter.cur = entries
-		iter.curPos = sort.Search(len(entries), func(i int) bool { return entries[i].TsNs > iter.startTsNs })
+		iter.currentFileIterator = newLogFileIterator(iter.locator, iter.cache, string(t.FileEntry.FullPath), t.FileEntry.GetChunks(), iter.startTsNs, iter.stopTsNs)
 	}
 }

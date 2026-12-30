@@ -3,10 +3,12 @@ package s3api
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 )
@@ -62,10 +64,16 @@ func (s3a *S3ApiServer) routedProbeContext(filer pb.ServerAddress) (context.Cont
 // owner (the same route key the write path hashes), so a read sees a just-written
 // object without waiting for cross-filer replication. On the owner's ErrNotFound it
 // probes the key's prior owner once during a rebalance window; falls back to
-// getEntry when no owner is resolvable.
+// getEntry when no owner is resolvable. A "dir/" key resolves only to a directory:
+// its lookup joins an empty name onto the directory's path, where a file "dir"
+// would otherwise answer for it.
 func (s3a *S3ApiServer) getObjectEntryRoutedByKey(bucket, object string) (*filer_pb.Entry, error) {
 	dir, name := util.NewFullPath(s3a.bucketDir(bucket), object).DirAndName()
-	return s3a.getObjectScopedEntryRoutedByKey(bucket, object, dir, name)
+	entry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, object, dir, name)
+	if err == nil && strings.HasSuffix(object, "/") && !entry.IsDirectory {
+		return nil, filer_pb.ErrNotFound
+	}
+	return entry, err
 }
 
 // getObjectScopedEntryRoutedByKey reads dir/name the way
@@ -209,7 +217,7 @@ func (s3a *S3ApiServer) lookupEntryPreferringOwner(owner pb.ServerAddress, dir, 
 // lookupEntryOnFiler resolves dir/name against a single filer, without failover.
 func (s3a *S3ApiServer) lookupEntryOnFiler(ctx context.Context, filer pb.ServerAddress, dir, name string) (*filer_pb.Entry, error) {
 	var entry *filer_pb.Entry
-	err := pb.WithFilerClient(false, 0, filer, s3a.option.GrpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+	err := pb.WithGrpcFilerClient(false, 0, filer, s3a.option.GrpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 		resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: dir,
 			Name:      name,

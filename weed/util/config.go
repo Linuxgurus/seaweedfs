@@ -1,8 +1,14 @@
 package util
 
 import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/spf13/viper"
@@ -33,10 +39,88 @@ type Configuration interface {
 	SetDefault(key string, value interface{})
 }
 
+// securityConfigFile names the security.toml that LoadConfiguration read, or
+// "security.toml" when the settings came from the environment only.
+func securityConfigFile() string {
+	if f := viper.ConfigFileUsed(); f != "" {
+		return f
+	}
+	return "security.toml"
+}
+
+// LoadSecurityConfiguration merges security.toml once per process and exits
+// when fips.mode does not match the fips140 GODEBUG (RequireFipsMode) or a
+// JWT signing key is too short for GODEBUG=fips140=only; outside that mode it
+// warns about such a key.
 func LoadSecurityConfiguration() {
 	loadSecurityConfigOnce.Do(func() {
 		LoadConfiguration("security", false)
+		RequireFipsMode()
+		if err := CheckFips140SigningKeys(securityConfigFile(), GetViper()); err != nil {
+			glog.Fatalf("%s: this process runs with GODEBUG=fips140=only, and stops because %v; replace them on every server that uses them, with or without downtime, see %s",
+				securityConfigFile(), err, JwtSigningKeysWiki)
+		}
 	})
+}
+
+// errSecurityConfigUnreadable leaves out the parser error, which can quote
+// configuration values.
+var errSecurityConfigUnreadable = errors.New("security.toml exists but cannot be read or parsed; fix it or remove it, since running without its TLS settings would send credentials in plaintext")
+
+// LoadSecurityConfigurationOrError is LoadConfiguration("security", false) for
+// clients that must not start without the settings a present security.toml
+// holds: a missing file is fine, an unreadable or malformed one is an error.
+func LoadSecurityConfigurationOrError() error {
+	if _, err := LoadConfigurationOrError("security"); err != nil {
+		return errSecurityConfigUnreadable
+	}
+	return nil
+}
+
+// LoadConfigurationOrError is LoadConfiguration(configFileName, false) for
+// callers that must not run without the settings a present file holds: a
+// missing file is not loaded, an unreadable or malformed one is an error.
+// The file is read once, and its parser error is left out because it can
+// quote configuration values.
+func LoadConfigurationOrError(configFileName string) (loaded bool, err error) {
+	vp.Lock()
+	defer vp.Unlock()
+	if candidate, denied := configurationSearchDenied(configFileName); denied {
+		return false, fmt.Errorf("%s exists but cannot be read or parsed", candidate)
+	}
+	setConfigurationPaths(viper.GetViper(), configFileName)
+	mergeErr := viper.MergeInConfig()
+	if mergeErr == nil {
+		return true, nil
+	}
+	var notFound viper.ConfigFileNotFoundError
+	if errors.As(mergeErr, &notFound) {
+		return false, nil
+	}
+	return false, fmt.Errorf("%s exists but cannot be read or parsed", viper.ConfigFileUsed())
+}
+
+// configurationSearchDenied returns the first configFileName candidate, in
+// search order and before any regular file, that is present but not a file
+// Viper can select: a directory, or a path whose check failed for a reason
+// other than it, or a directory on its path, not existing (lack of
+// permission, a symlink loop). Viper's search skips such a candidate as
+// absent, which would hide it or select a lower-priority file instead.
+func configurationSearchDenied(configFileName string) (candidate string, denied bool) {
+	for _, dir := range configurationPaths() {
+		dir = os.ExpandEnv(dir)
+		for _, ext := range viper.SupportedExts {
+			candidate = filepath.Join(dir, configFileName+"."+ext)
+			info, err := os.Stat(candidate)
+			if err == nil && !info.IsDir() {
+				return "", false
+			}
+			if err == nil || (!errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)) {
+				return candidate, true
+			}
+		}
+	}
+	return "", false
 }
 
 func LoadConfiguration(configFileName string, required bool) (loaded bool) {
@@ -74,8 +158,9 @@ func LoadConfiguration(configFileName string, required bool) (loaded bool) {
 // environment overrides. Unlike LoadConfiguration it does not merge, so a key
 // the file no longer sets reads as unset. A non-empty configFile is read in
 // place of searching the configuration directories. used is the file read, or
-// empty when none could be; the environment still applies then.
-func ReadConfiguration(configFileName, configFile string) (v *ViperProxy, used string) {
+// empty when none could be; the environment still applies then. The read
+// error is returned rather than logged: parser errors can quote values.
+func ReadConfiguration(configFileName, configFile string) (v *ViperProxy, used string, readErr error) {
 	fresh := viper.New()
 	setEnvOverrides(fresh)
 	if configFile != "" {
@@ -84,19 +169,22 @@ func ReadConfiguration(configFileName, configFile string) (v *ViperProxy, used s
 		setConfigurationPaths(fresh, configFileName)
 	}
 	if err := fresh.ReadInConfig(); err != nil {
-		glog.V(1).Infof("Reading %s: %v", configFileName, err)
-		return NewViperProxy(fresh), ""
+		return NewViperProxy(fresh), "", err
 	}
-	return NewViperProxy(fresh), fresh.ConfigFileUsed()
+	return NewViperProxy(fresh), fresh.ConfigFileUsed(), nil
+}
+
+// configurationPaths are the directories searched for configuration files,
+// in order.
+func configurationPaths() []string {
+	return []string{ResolvePath(ConfigurationFileDirectory.String()), ".", "$HOME/.seaweedfs", "/usr/local/etc/seaweedfs/", "/etc/seaweedfs/"}
 }
 
 func setConfigurationPaths(v *viper.Viper, configFileName string) {
 	v.SetConfigName(configFileName)
-	v.AddConfigPath(ResolvePath(ConfigurationFileDirectory.String()))
-	v.AddConfigPath(".")
-	v.AddConfigPath("$HOME/.seaweedfs")
-	v.AddConfigPath("/usr/local/etc/seaweedfs/")
-	v.AddConfigPath("/etc/seaweedfs/")
+	for _, dir := range configurationPaths() {
+		v.AddConfigPath(dir)
+	}
 }
 
 func setEnvOverrides(v *viper.Viper) {
@@ -128,6 +216,14 @@ func (vp *ViperProxy) AutomaticEnv() {
 	vp.Lock()
 	defer vp.Unlock()
 	vp.v.AutomaticEnv()
+}
+
+// Get returns the value at key as viper holds it, without converting it, so
+// a caller can tell a string from an array or a table.
+func (vp *ViperProxy) Get(key string) interface{} {
+	vp.Lock()
+	defer vp.Unlock()
+	return deepCopyValue(vp.v.Get(key))
 }
 
 func (vp *ViperProxy) GetString(key string) string {
@@ -180,6 +276,12 @@ func deepCopyValue(v interface{}) interface{} {
 		out := make([]interface{}, len(nested))
 		for i, item := range nested {
 			out[i] = deepCopyValue(item)
+		}
+		return out
+	case []map[string]interface{}:
+		out := make([]map[string]interface{}, len(nested))
+		for i, item := range nested {
+			out[i] = deepCopyStringMap(item)
 		}
 		return out
 	default:

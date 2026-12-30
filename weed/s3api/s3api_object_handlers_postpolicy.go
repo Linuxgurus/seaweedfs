@@ -20,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -92,7 +93,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	if s3a.iam.isEnabled() {
 		identity, errCode = s3a.iam.doesPolicySignatureMatch(r.Context(), formValues)
 		if errCode != s3err.ErrNone {
-			s3err.WriteErrorResponse(w, r, refineDenialForBucketName(r, identity, errCode))
+			s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, errCode))
 			return
 		}
 		if identity != nil {
@@ -170,14 +171,14 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 	if errCode := s3a.iam.AuthorizeObjectWrite(policyReq, identity, bucket, object); errCode != s3err.ErrNone {
-		s3err.WriteErrorResponse(w, r, refineDenialForBucketName(r, identity, errCode))
+		s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, errCode))
 		return
 	}
 	// An acl or x-amz-grant-* form field rides onto the upload as ACL headers,
 	// which the PUT path only applies under s3:PutObjectAcl.
 	if postRequestsAcl(r) {
 		if errCode := s3a.iam.AuthorizeObjectAclWrite(policyReq, identity, bucket, object); errCode != s3err.ErrNone {
-			s3err.WriteErrorResponse(w, r, refineDenialForBucketName(r, identity, errCode))
+			s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, errCode))
 			return
 		}
 	}
@@ -200,6 +201,10 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		}
 	}
 	// The bucket load above brings its policy into the engine.
+	if errCode := s3a.recheckTagConditionedPolicyWithLookup(policyReq, bucket, object, "", string(s3_constants.ACTION_WRITE), "PostPolicyBucketHandler"); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	if !s3a.iam.isEnabled() && postRequestsAcl(r) {
 		if errCode := s3a.checkPutObjectACLPolicy(policyReq, bucket, object); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
@@ -226,6 +231,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	var etag string
 	var versionId string
 	var sseMetadata SSEResponseMetadata
+	r, commit := withObjectCommit(r)
 	switch versioningState {
 	case s3_constants.VersioningEnabled:
 		versionId, etag, errCode, sseMetadata = s3a.putVersionedObject(r, bucket, object, fileBody, contentType)
@@ -245,10 +251,14 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	if versionId != "" {
 		w.Header().Set("x-amz-version-id", versionId)
 	}
+	logTsNs, size := commit.noted()
+	s3a.publishObjectEvent(r, s3notification.Event{
+		Name: s3notification.EventObjectCreatedPost, Bucket: bucket, Key: object,
+		Size: size, ETag: etag, VersionID: versionId, LogTsNs: logTsNs,
+	})
 
 	if successRedirect != "" {
-		// Replace raw query params..
-		redirectURL.RawQuery = getRedirectPostRawQuery(bucket, object, etag)
+		redirectURL.RawQuery = getRedirectPostRawQuery(redirectURL.RawQuery, bucket, object, etag)
 		w.Header().Set("Location", redirectURL.String())
 		s3err.WriteEmptyResponse(w, r, http.StatusSeeOther)
 		return
@@ -438,12 +448,17 @@ func validateFormFieldSize(formValues http.Header) error {
 	return nil
 }
 
-func getRedirectPostRawQuery(bucket, key, etag string) string {
+// getRedirectPostRawQuery appends bucket, key and etag to the
+// success_action_redirect URL's own query, as AWS S3 does.
+func getRedirectPostRawQuery(rawQuery, bucket, key, etag string) string {
 	redirectValues := make(url.Values)
 	redirectValues.Set("bucket", bucket)
 	redirectValues.Set("key", key)
 	redirectValues.Set("etag", "\""+etag+"\"")
-	return redirectValues.Encode()
+	if rawQuery == "" {
+		return redirectValues.Encode()
+	}
+	return rawQuery + "&" + redirectValues.Encode()
 }
 
 // Check to see if Policy is signed correctly, returning the signing identity.

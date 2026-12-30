@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
@@ -11,13 +12,18 @@ use seaweed_worker_core::pb::{
 use seaweed_worker_core::{DetectionSender, ExecutionSender, JobHandler};
 use tracing::warn;
 
-use crate::catalog::{NamespaceClient, SigningKey, parse_id};
+use crate::admin_cluster::AdminCluster;
+use crate::catalog::parse_id;
 use crate::dataset;
 use crate::jobs::vector_index::{
     EXECUTION_TIMEOUT_SECONDS, declare_build_runtime, is_vector_table,
 };
 use crate::jobs::{clamp, string_list, table_id};
-use crate::metadata_index::{self, DEFAULT_MIN_UNINDEXED_ROWS, DEFAULT_SEGMENT_ROWS, State};
+use crate::metadata_index::{
+    self, DEFAULT_MIN_UNINDEXED_ROWS, DEFAULT_SEGMENT_ROWS, Kind as ColumnKind, METADATA_KEYS,
+    State,
+};
+use crate::text_index;
 
 pub const JOB_TYPE: &str = "lance_metadata_index";
 
@@ -99,7 +105,7 @@ pub async fn pending(
 }
 
 /// Whether `fragments` hold a row whose `column` is NULL.
-async fn has_nulls(
+pub(crate) async fn has_nulls(
     dataset: &lance::Dataset,
     column: &str,
     fragments: &[(u32, u64)],
@@ -129,15 +135,46 @@ pub async fn run(
     min_unindexed_rows: u64,
     grace: std::time::Duration,
 ) -> Result<String> {
-    let column = metadata_index::keys_of(dataset)
+    run_in(
+        &METADATA_KEYS,
+        dataset,
+        key,
+        action,
+        segment_rows,
+        min_unindexed_rows,
+        grace,
+    )
+    .await
+}
+
+/// [`run`] for a `kind` column.
+pub async fn run_in(
+    kind: &ColumnKind,
+    dataset: &mut lance::Dataset,
+    key: &str,
+    action: Action,
+    segment_rows: u64,
+    min_unindexed_rows: u64,
+    grace: std::time::Duration,
+) -> Result<String> {
+    let column = metadata_index::keys_in(kind, dataset)
         .into_iter()
         .find(|k| k.key == key);
     match (action, column) {
         (Action::Add, None) => {
-            if !metadata_index::requests(dataset).iter().any(|k| k == key) {
+            let Some((_, request)) = metadata_index::requests_in(kind, dataset)
+                .into_iter()
+                .find(|(k, _)| k == key)
+            else {
                 return Ok(format!("{key} is no longer requested"));
-            }
-            let added = metadata_index::add_column(dataset, key).await?;
+            };
+            let meta = if kind == &text_index::TEXT_FIELDS {
+                text_index::column_meta(&request)
+            } else {
+                Vec::new()
+            };
+            let meta: Vec<(&str, &str)> = meta.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let added = metadata_index::add_column_in(kind, dataset, key, &meta).await?;
             if added.state != Some(State::Building) {
                 return Ok(format!(
                     "{key} was withdrawn while {} was added",
@@ -194,18 +231,14 @@ pub async fn run(
 /// indexes, as each index's table records them. The admin dispatches a job
 /// when an operator asks; detection finds the rest.
 pub struct MetadataIndexHandler {
-    namespace_url: String,
-    storage: dataset::Storage,
-    signing_key: Option<SigningKey>,
+    cluster: Arc<AdminCluster>,
     metrics: Option<crate::metrics::LanceMetrics>,
 }
 
 impl MetadataIndexHandler {
-    pub fn new(namespace_url: String) -> Self {
+    pub fn new(cluster: Arc<AdminCluster>) -> Self {
         Self {
-            namespace_url,
-            storage: dataset::Storage::default(),
-            signing_key: None,
+            cluster,
             metrics: None,
         }
     }
@@ -213,20 +246,6 @@ impl MetadataIndexHandler {
     pub fn with_metrics(mut self, metrics: Option<crate::metrics::LanceMetrics>) -> Self {
         self.metrics = metrics;
         self
-    }
-
-    pub fn with_storage(mut self, storage: dataset::Storage) -> Self {
-        self.storage = storage;
-        self
-    }
-
-    pub fn with_signing_key(mut self, signing_key: Option<SigningKey>) -> Self {
-        self.signing_key = signing_key;
-        self
-    }
-
-    fn client(&self) -> NamespaceClient {
-        NamespaceClient::new(self.namespace_url.clone()).with_signing_key(self.signing_key.as_ref())
     }
 }
 
@@ -249,7 +268,10 @@ fn settings(values: &HashMap<String, ConfigValue>) -> (u64, u64) {
     )
 }
 
-fn string_param(parameters: &HashMap<String, ConfigValue>, name: &str) -> Option<String> {
+pub(crate) fn string_param(
+    parameters: &HashMap<String, ConfigValue>,
+    name: &str,
+) -> Option<String> {
     match parameters.get(name)?.kind.as_ref()? {
         Kind::StringValue(s) => Some(s.clone()),
         _ => None,
@@ -328,7 +350,8 @@ impl JobHandler for MetadataIndexHandler {
     ) -> Result<()> {
         let (_, min_unindexed_rows) = settings(&request.worker_config_values);
         let max_results = usize::try_from(request.max_results).unwrap_or(0);
-        let client = self.client();
+        let client = self.cluster.client()?;
+        let storage = self.cluster.storage()?;
         let mut proposals = Vec::new();
         let mut has_more = false;
         'tables: for encoded in &client.list_all_tables().await? {
@@ -336,7 +359,7 @@ impl JobHandler for MetadataIndexHandler {
             if !is_vector_table(&id) {
                 continue;
             }
-            let table = match dataset::open(&client, &id, &self.storage).await {
+            let table = match dataset::open(&client, &id, &storage).await {
                 Ok(table) => table,
                 Err(err) => {
                     if let Some(counters) = &self.metrics {
@@ -412,8 +435,9 @@ impl JobHandler for MetadataIndexHandler {
             stage: format!("{} {key}", action.as_str()),
             ..Default::default()
         })?;
-        let client = self.client();
-        let mut table = dataset::open(&client, &id, &self.storage).await?;
+        let client = self.cluster.client()?;
+        let storage = self.cluster.storage()?;
+        let mut table = dataset::open(&client, &id, &storage).await?;
         let summary = run(
             &mut table.dataset,
             &key,

@@ -39,7 +39,8 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		var entry *filer_pb.Entry
 		var entryVersionTsNs entryVersion
 		freshLookup := false
-		if existingFh, found := wfs.fhMap.FindFileHandle(inode); found {
+		existingFh, found := wfs.fhMap.FindFileHandle(inode)
+		if found {
 			entry = existingFh.UpdateEntry(func(entry *filer_pb.Entry) {
 				if entry != nil && existingFh.entry.Attributes == nil {
 					entry.Attributes = &filer_pb.FuseAttributes{}
@@ -48,6 +49,12 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			entryVersionTsNs = entryVersion{tsNs: existingFh.entryVersionTsNs.Load(), signature: existingFh.entryVersionSignature.Load()}
 		} else {
 			entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
+			if status == fuse.ENOENT {
+				// The name the kernel resolved is gone from the filer: ESTALE
+				// has the open look it up again (with O_CREAT, create it),
+				// where ENOENT failed it.
+				return nil, 0, wfs.pathlessInodeStatus(inode, status)
+			}
 			if status != fuse.OK {
 				return nil, 0, status
 			}
@@ -66,7 +73,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		}
 		// need to AcquireFileHandle again to ensure correct handle counter
 		var existed, draining bool
-		fileHandle, openFh, existed, draining = wfs.fhMap.AcquireFileHandle(wfs, inode, entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature, flags&syscall.O_APPEND != 0)
+		fileHandle, openFh, existed, draining = wfs.fhMap.acquireFileHandle(wfs, inode, entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature, flags&syscall.O_APPEND != 0, existingFh, nil)
 		if draining {
 			// A RELEASE slipped between waitForPendingAsyncFlush and this
 			// attach: the handle's last open closed and its deferred flush
@@ -77,6 +84,9 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			continue
 		}
 		fileHandle.RememberPath(path)
+		if !existed {
+			wfs.exportedHandles.AcquireHandle(inode, path)
+		}
 		if existed && freshLookup {
 			// Another opener created the handle while our lookup was in flight;
 			// install only state that provably improves on what it holds.
@@ -91,15 +101,21 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 	// assigned per-mount and differ across mount instances.
 	if wfs.lockClient != nil && flags&fuse.O_ANYWRITE != 0 && fileHandle.dlmLock == nil {
 		owner := fmt.Sprintf("mount-%d", wfs.signature)
-		fileHandle.dlmLock = wfs.lockClient.NewBlockingLongLivedLock(
-			string(path), owner, lock_manager.LiveLockTTL,
+		lock, err := wfs.lockClient.NewBlockingLongLivedLockContext(ctx,
+			string(path), owner, lock_manager.LiveLockTTL, 0,
 		)
-		if fileHandle.dlmLock == nil {
+		if err != nil {
+			wfs.ReleaseHandle(openFh)
+			if ctx.Err() != nil {
+				// interrupted while another mount holds the file
+				return nil, 0, fuse.EINTR
+			}
 			// No lock server is reachable: proceeding would silently drop
 			// cross-mount write serialization, so fail the open instead.
-			wfs.ReleaseHandle(openFh)
+			glog.Warningf("create lock %s: %v", path, err)
 			return nil, 0, fuse.Status(syscall.EAGAIN)
 		}
+		fileHandle.dlmLock = lock
 		glog.V(1).Infof("DLM lock acquired for %s", path)
 		// The previous holder's flush may not have reached the local cache,
 		// and the lock orders this writer after it: take the filer's entry.
@@ -163,9 +179,28 @@ func (wfs *WFS) ReleaseHandle(handleId FileHandleId) {
 	// pending-flush registration.  Lock ordering: pendingAsyncFlushMu → fhMap.
 	wfs.pendingAsyncFlushMu.Lock()
 	fhToRelease := wfs.fhMap.ReleaseByHandle(handleId)
-	if fhToRelease != nil && fhToRelease.asyncFlushPending {
+	if fhToRelease != nil {
+		wfs.exportedHandles.ReleaseHandle(fhToRelease.inode)
+	}
+	if fhToRelease != nil && (fhToRelease.asyncFlushPending || wfs.option.SSES3CSIWrite) {
 		done := make(chan struct{})
+		if wfs.pendingAsyncFlush == nil {
+			wfs.pendingAsyncFlush = make(map[uint64]chan struct{})
+		}
 		wfs.pendingAsyncFlush[fhToRelease.inode] = done
+		if !fhToRelease.asyncFlushPending {
+			// Rollback can perform a Filer RPC. Fence only this inode, without
+			// holding the map mutex or delaying unrelated opens. The
+			// deletion itself joins the shutdown drain before its RPC.
+			wfs.pendingAsyncFlushMu.Unlock()
+			fhToRelease.ReleaseHandle()
+			wfs.pendingAsyncFlushMu.Lock()
+			wfs.fhMap.RemoveFileHandle(fhToRelease.fh, fhToRelease.inode)
+			delete(wfs.pendingAsyncFlush, fhToRelease.inode)
+			close(done)
+			wfs.pendingAsyncFlushMu.Unlock()
+			return
+		}
 		// Add(1) while holding the mutex so WaitForAsyncFlush cannot
 		// observe a zero counter and close the channel before we send.
 		wfs.asyncFlushWg.Add(1)

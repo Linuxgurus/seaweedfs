@@ -75,6 +75,7 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 	}
 	glog.V(0).Infof("Using %s EC config for volume %d: %s", layoutSource, req.VolumeId, ecCtx.String())
 
+	stagedEcxFileName := v.IndexFileName() + ".ecx.tmp"
 	shouldCleanup := true
 	defer func() {
 		if !shouldCleanup {
@@ -84,6 +85,7 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 			os.Remove(baseFileName + ecCtx.ToExt(i))
 		}
 		os.Remove(v.IndexFileName() + ".ecx")
+		os.Remove(stagedEcxFileName)
 		os.Remove(erasure_coding.BitrotSidecarPath(baseFileName, 0))
 	}()
 
@@ -111,9 +113,11 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 	// is read for EC encoding. If a write sneaks in after .ecx but before/during
 	// EC encoding, the shards contain MORE data than .ecx references, which is
 	// harmless (the extra data is simply not indexed).
-
-	// write .ecx file from the current .idx
-	if err := erasure_coding.WriteSortedFileFromIdx(v.IndexFileName(), ".ecx"); err != nil {
+	//
+	// The .ecx is staged and renamed into place only after the shards are
+	// synced: the loader drops shards that have no .ecx while the .dat is
+	// still there, so a crash mid-encode never leaves a mountable set.
+	if err := erasure_coding.WriteSortedFileFromIdx(v.IndexFileName(), ".ecx.tmp"); err != nil {
 		return nil, fmt.Errorf("WriteSortedFileFromIdx %s: %v", v.IndexFileName(), err)
 	}
 
@@ -121,6 +125,12 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 	ecBitrot, err := erasure_coding.WriteEcFiles(baseFileName, ecCtx)
 	if err != nil {
 		return nil, fmt.Errorf("WriteEcFiles %s: %v", baseFileName, err)
+	}
+	if err := os.Rename(stagedEcxFileName, v.IndexFileName()+".ecx"); err != nil {
+		return nil, fmt.Errorf("publish %s.ecx: %v", v.IndexFileName(), err)
+	}
+	if err := util.FsyncDir(filepath.Dir(v.IndexFileName())); err != nil {
+		return nil, fmt.Errorf("sync dir of %s.ecx: %v", v.IndexFileName(), err)
 	}
 	// Persist the generation-0 bitrot checksum sidecar (<base>.ecsum) alongside
 	// the shards so it travels with them during distribution (copy_ecsum_file).
@@ -195,6 +205,9 @@ func ecRebuildErrorWithIds(rebuiltShardIds []uint32, err error) error {
 // VolumeEcShardsRebuild generates the any of the missing .ec00 ~ .ec13 files
 func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_server_pb.VolumeEcShardsRebuildRequest) (*volume_server_pb.VolumeEcShardsRebuildResponse, error) {
 	if err := vs.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
+	if err := checkVolumeCollection(req.Collection); err != nil {
 		return nil, err
 	}
 	if err := vs.CheckMaintenanceMode(); err != nil {
@@ -387,8 +400,11 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 }
 
 // VolumeEcShardsCopy copy the .ecx and some ec data slices
-func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_server_pb.VolumeEcShardsCopyRequest) (*volume_server_pb.VolumeEcShardsCopyResponse, error) {
+func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_server_pb.VolumeEcShardsCopyRequest) (_ *volume_server_pb.VolumeEcShardsCopyResponse, err error) {
 	if err := vs.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
+	if err := checkVolumeCollection(req.Collection); err != nil {
 		return nil, err
 	}
 	if err := vs.CheckMaintenanceMode(); err != nil {
@@ -401,6 +417,13 @@ func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_serv
 	}
 
 	glog.V(0).Infof("VolumeEcShardsCopy: %v", req)
+	defer func() {
+		if err != nil {
+			reason := ecShardCopyFailureReason(err)
+			stats.VolumeServerEcShardCopyFailures.WithLabelValues(req.Collection, reason).Inc()
+			glog.Warningf("VolumeEcShardsCopy volume %d shards %v from %s failed (%s): %v", req.VolumeId, req.ShardIds, req.SourceDataNode, reason, err)
+		}
+	}()
 
 	// Overlapping copies of one vid would share the staged index, and a failed
 	// one's cleanup would remove shards another already committed.
@@ -485,7 +508,7 @@ func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_serv
 	// A failed copy removes what it added, or every retry against the same
 	// unusable source strands another unmounted shard on this disk.
 	var created ecCopyCreatedFiles
-	err := operation.WithVolumeServerClientOptions(true, pb.ServerAddress(req.SourceDataNode), func(client volume_server_pb.VolumeServerClient) error {
+	err = operation.WithVolumeServerClientOptions(true, pb.ServerAddress(req.SourceDataNode), func(client volume_server_pb.VolumeServerClient) error {
 
 		// The index is staged first, so a source whose .ecx is unusable fails
 		// the copy before any shard lands here. It is committed after every
@@ -603,6 +626,26 @@ func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_serv
 	}
 
 	return &volume_server_pb.VolumeEcShardsCopyResponse{}, nil
+}
+
+// ecShardCopyFailureReason maps a failed EC shard copy to a bounded reason
+// label. Errors from the source arrive as gRPC text, so it matches messages.
+func ecShardCopyFailureReason(err error) string {
+	code := status.Code(err)
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, ".ecx is 0 bytes"):
+		return stats.EcShardCopyEmptyIndex
+	case code == codes.ResourceExhausted || strings.Contains(msg, "no space left"):
+		return stats.EcShardCopyNoSpace
+	case code == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "deadline exceeded") || strings.Contains(msg, "deadlineexceeded") || strings.Contains(msg, "deadline expired") || strings.Contains(msg, "deadline has elapsed") || strings.Contains(msg, "timeout") || strings.Contains(msg, "timed out"):
+		return stats.EcShardCopyTimeout
+	case code == codes.NotFound || strings.Contains(msg, "not found") || strings.Contains(msg, "notfound"):
+		return stats.EcShardCopySourceNotFound
+	case strings.Contains(msg, "input/output error"):
+		return stats.EcShardCopyIoError
+	}
+	return stats.EcShardCopyOther
 }
 
 // requireMountedEncodeRun refuses a copied .vif of another encode run than the
@@ -807,18 +850,25 @@ func (vs *VolumeServer) VolumeEcShardsDelete(ctx context.Context, req *volume_se
 	if err := vs.checkGrpcAdminAuth(ctx); err != nil {
 		return nil, err
 	}
+	if err := checkVolumeCollection(req.Collection); err != nil {
+		return nil, err
+	}
 
 	bName := erasure_coding.EcShardBaseFileName(req.Collection, int(req.VolumeId))
 
 	if req.FullTeardown {
+		// Both teardowns hold the lifecycle lock, which copies, mounts and rebuilds
+		// of this vid also hold. For the fenced teardown this makes the generation
+		// check and the removal one step: a newer generation installed in between
+		// would otherwise be removed on the strength of the older one read before.
+		lifecycle := vs.store.EcLifecycleLock(needle.VolumeId(req.VolumeId))
+		lifecycle.Lock()
+		defer lifecycle.Unlock()
 		if req.EncodeTsNs == 0 {
 			// Blanket teardown (shell pre-encode cleanup / pre-upgrade caller): evict the
 			// volume and wipe every EC artifact for it on every disk, not just the listed
 			// shards, so a remote node retains no stale generation a fresh copy collides with.
 			glog.V(0).Infof("ec volume %s full teardown", bName)
-			lifecycle := vs.store.EcLifecycleLock(needle.VolumeId(req.VolumeId))
-			lifecycle.Lock()
-			defer lifecycle.Unlock()
 			vs.store.UnloadEcVolume(needle.VolumeId(req.VolumeId))
 			for _, location := range vs.store.Locations {
 				dataBase := storage.VolumeFileName(location.Directory, req.Collection, int(req.VolumeId))
@@ -1214,6 +1264,9 @@ func isEcDataShardFile(fileName, baseName string) bool {
 }
 
 func (vs *VolumeServer) VolumeEcShardsMount(ctx context.Context, req *volume_server_pb.VolumeEcShardsMountRequest) (*volume_server_pb.VolumeEcShardsMountResponse, error) {
+	if err := checkVolumeCollection(req.Collection); err != nil {
+		return nil, err
+	}
 
 	glog.V(0).Infof("VolumeEcShardsMount: %v", req)
 
@@ -1295,6 +1348,10 @@ func (vs *VolumeServer) VolumeEcShardsUnmount(ctx context.Context, req *volume_s
 }
 
 func (vs *VolumeServer) VolumeEcShardRead(req *volume_server_pb.VolumeEcShardReadRequest, stream volume_server_pb.VolumeServer_VolumeEcShardReadServer) error {
+
+	if req.Size < 0 {
+		return status.Errorf(codes.InvalidArgument, "invalid read size %d", req.Size)
+	}
 
 	// Resolve the shard together with the EcVolume on the disk that owns it,
 	// rather than a first-match volume on a sibling disk: on a multi-disk server
@@ -1430,6 +1487,9 @@ func isLiveInLocalEcVolume(localEcVolume *erasure_coding.EcVolume, req *volume_s
 // VolumeEcShardsToVolume generates the .idx, .dat files from .ecx, .ecj and .ec01 ~ .ec14 files
 func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_server_pb.VolumeEcShardsToVolumeRequest) (*volume_server_pb.VolumeEcShardsToVolumeResponse, error) {
 	if err := vs.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
+	if err := checkVolumeCollection(req.Collection); err != nil {
 		return nil, err
 	}
 	if err := vs.CheckMaintenanceMode(); err != nil {
@@ -1589,13 +1649,6 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 		return nil, fmt.Errorf("WriteIdxFileFromEcIndex %s: %v", v.IndexBaseFileName(), err)
 	}
 
-	// The EC generation is gone; drop its bitrot sidecar(s) so a later EC
-	// re-encode cannot mistake a stale .ecsum for protection.
-	removeBitrotSidecars(dataBaseFileName)
-	if indexBaseFileName != dataBaseFileName {
-		removeBitrotSidecars(indexBaseFileName)
-	}
-
 	if err := vs.store.CompactVolumeFiles(
 		needle.VolumeId(req.VolumeId),
 		v.Collection,
@@ -1621,15 +1674,23 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 	// index directory it would find the volume's leftover EC .vif instead and
 	// skip it as EC metadata. Moving the .idx next to the .dat lets the mount
 	// find the volume; VolumeConsolidateIndex returns it to the index directory
-	// once the EC shards are deleted.
+	// once the EC shards are deleted. A failed move fails the decode so the
+	// caller keeps the shards instead of mounting an older data-dir .idx.
 	if volumeLocation.IdxDirectory != volumeLocation.Directory {
 		idxSrc := storage.VolumeFileName(volumeLocation.IdxDirectory, v.Collection, int(req.VolumeId)) + ".idx"
 		idxDst := storage.VolumeFileName(volumeLocation.Directory, v.Collection, int(req.VolumeId)) + ".idx"
 		if util.FileExists(idxSrc) {
 			if moveErr := storage.RenameOrCopyFile(idxSrc, idxDst); moveErr != nil {
-				glog.Warningf("co-locate rebuilt index %s -> %s: %v", idxSrc, idxDst, moveErr)
+				return nil, fmt.Errorf("co-locate rebuilt index %s -> %s: %w", idxSrc, idxDst, moveErr)
 			}
 		}
+	}
+
+	// The EC generation is gone; drop its bitrot sidecar(s) so a later EC
+	// re-encode cannot mistake a stale .ecsum for protection.
+	removeBitrotSidecars(dataBaseFileName)
+	if indexBaseFileName != dataBaseFileName {
+		removeBitrotSidecars(indexBaseFileName)
 	}
 
 	return &volume_server_pb.VolumeEcShardsToVolumeResponse{}, nil

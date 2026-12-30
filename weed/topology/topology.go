@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,11 +47,16 @@ type Topology struct {
 	ecShardMap     map[needle.VolumeId]*EcShardLocations
 	ecShardMapLock sync.RWMutex
 
+	// fences counts the collection fences FenceGrowth holds up, so a
+	// broadcast skips looking for fenced collections while there are none.
+	fences atomic.Int32
+
 	pulse int64
 
 	volumeSizeLimit          uint64
 	replicationAsMin         bool
 	maxWritableVolumes       int
+	degradedGrown            atomic.Bool // set once a volume was grown degraded, see volume_growth_degraded.go
 	vacuumDisabledByOperator atomic.Bool // true when operator manually disables vacuum
 	vacuumDisabledByPlugin   atomic.Bool // true when disabled by the vacuum plugin monitor
 	adminServerConnectedFunc func() bool // optional callback to check admin server presence
@@ -59,6 +65,7 @@ type Topology struct {
 
 	chanFullVolumes    chan storage.VolumeInfo
 	chanCrowdedVolumes chan storage.VolumeInfo
+	writableChanges    *writableChanges
 
 	Configuration *Configuration
 
@@ -67,16 +74,30 @@ type Topology struct {
 	HashicorpRaft        *hashicorpRaft.Raft
 	barrierLock          sync.Mutex
 	barrierDone          bool
+	barrierTerm          uint64
 
 	UuidAccessLock sync.RWMutex
-	UuidMap        map[string][]string
+	UuidMap        map[*DataNode][][]string // directory uuids each heartbeat stream of a data node registered
 
 	topologyId     string
 	topologyIdLock sync.RWMutex
+	startedAt      atomic.Int64
 
 	lastLeaderChangeTime     time.Time
 	hadVolumesAtLeaderChange bool
 	lastLeaderChangeTimeLock sync.RWMutex
+
+	// warmupLock guards what the warm-up has heard since the last leader
+	// change: each volume server's reports, and the servers it waits for, nil
+	// until named, with how many of those have not reported both lists yet.
+	// warmupDone ends the warm-up once none is left; warmupTerm counts leader
+	// changes.
+	warmupLock     sync.Mutex
+	warmupReports  map[string]WarmupReport
+	warmupExpected map[string]struct{}
+	warmupPending  int
+	warmupTerm     uint64
+	warmupDone     atomic.Bool
 
 	// dataNodeIndex is an address -> *DataNode lookup so callers (e.g. the
 	// Ping admission gate) do not have to walk every dc/rack/node tier on
@@ -91,6 +112,7 @@ type Topology struct {
 	lastPersistedMaxVolumeId  atomic.Uint32
 	lastPersistedTopologyId   atomic.Value
 	lastPersistedGrowthFrozen atomic.Bool
+	lastPersistedStartedAt    atomic.Int64
 
 	// growthFrozenState packs the freeze flag and its generation into one
 	// value: 0 = unfrozen, -1 = frozen without a recorded instant (entries
@@ -135,14 +157,19 @@ type Topology struct {
 	growthFreezeApplyLock sync.Mutex
 
 	// quarantinedVolumeIds are (node, vid) pairs force-read-only because the
-	// vid collided across layouts. Kept separate from the reported flag so
-	// later heartbeats from the same server cannot quietly undo it.
+	// vid collided across layouts or with EC shards of the same id. Kept
+	// separate from the reported flag so later heartbeats from the same
+	// server cannot quietly undo it.
 	quarantinedVolumeIds sync.Map
 	// quarantineLock serializes each quarantine record update with the layout
 	// mark it justifies: a release pass and a heartbeat read-only flag update
 	// each observe record and mark as one state, never a mark whose record
 	// was already deleted or a cleared mark whose record is not yet visible.
 	quarantineLock sync.Mutex
+	// quarantineMarkReleases holds, under quarantineLock, whether a release
+	// that ran while the copy's read-only mark was in flight kept it
+	// read-only; the push applies that verdict when it returns.
+	quarantineMarkReleases map[quarantinedVolume]bool
 	// quarantinePushLocks serialize the remote mark/unmark calls per replica
 	// so a push decided under an older record state cannot land on the
 	// volume server after a newer one. Keyed by replica so a slow server
@@ -158,6 +185,21 @@ type Topology struct {
 	// (VolumeMarkReadonly/VolumeMarkWritable). nil keeps quarantine at the
 	// layout level only.
 	QuarantineVolumeFn func(dn *DataNode, vid needle.VolumeId, readOnly bool) error
+
+	// fileIdCeiling is the end of the file ids recorded through raft as
+	// handed out, and ownFileIdCeiling the one this master recorded last,
+	// under fileIdCeilingBy: another master can record the same value.
+	// othersFileIdCeiling is the highest one recorded by other masters.
+	fileIdCeiling       atomic.Uint64
+	ownFileIdCeiling    atomic.Uint64
+	othersFileIdCeiling atomic.Uint64
+	fileIdCeilingBy     string
+	fileIdCeilingLock   sync.Mutex
+	// fileKeyReporters are the volume servers that reported to this master
+	// since the leader last changed
+	fileKeyReporters sync.Map
+	// ignoredFileKeys is the last out-of-range key each server reported
+	ignoredFileKeys sync.Map
 }
 
 type quarantinedVolume struct {
@@ -169,6 +211,9 @@ type quarantinedVolumeState struct {
 	reported bool
 	enforced bool
 	retry    bool
+	// marking is set while the read-only mark is pushed: the server can
+	// apply it, and report it, before the push returns
+	marking bool
 }
 
 type quarantinePushLock struct {
@@ -181,26 +226,52 @@ func (t *Topology) isQuarantined(dn *DataNode, vid needle.VolumeId) bool {
 	return ok
 }
 
-// pushQuarantine sends the remote mark only while it still matches the
-// record: a read-only push requires the pair to exist, a writable push
-// requires it to be gone. The bool reports whether the remote call was
-// actually made, so callers can tell a skipped stale push from a failed one.
-func (t *Topology) pushQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bool) (bool, error) {
+// pushQuarantine sends the read-only mark while the pair is quarantined. A
+// release that ran while it was in flight and let the copy go writable gets
+// its writable push here, after the mark, under the same push lock.
+func (t *Topology) pushQuarantine(dn *DataNode, vid needle.VolumeId) {
 	unlock := t.lockQuarantinePush(quarantinedVolume{dn.Id(), vid})
 	defer unlock()
-	return t.sendQuarantine(dn, vid, readOnly)
+	if _, reopen, _ := t.sendQuarantine(dn, vid, true); reopen {
+		t.sendQuarantineWritable(dn, vid)
+	}
 }
 
-// sendQuarantine runs the record check and remote mark; the caller holds
-// the replica's push lock.
-func (t *Topology) sendQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bool) (bool, error) {
+// sendQuarantine sends the remote mark only while it still matches the
+// record: a read-only push requires the pair to exist, a writable push
+// requires it to be gone. The caller holds the replica's push lock. A
+// read-only mark is recorded as enforced in the step that ends its marking
+// window, even when the call fails: the server may have applied it before
+// the failure. reopen reports a release during that window that left the
+// copy writable.
+func (t *Topology) sendQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bool) (pushed, reopen bool, err error) {
+	q := quarantinedVolume{dn.Id(), vid}
 	t.quarantineLock.Lock()
-	_, exists := t.quarantinedVolumeIds.Load(quarantinedVolume{dn.Id(), vid})
+	v, exists := t.quarantinedVolumeIds.Load(q)
+	if exists && readOnly {
+		state := v.(quarantinedVolumeState)
+		state.marking = true
+		t.quarantinedVolumeIds.Store(q, state)
+	}
 	t.quarantineLock.Unlock()
 	if exists != readOnly {
-		return false, nil
+		return false, false, nil
 	}
-	return true, t.QuarantineVolumeFn(dn, vid, readOnly)
+	err = t.QuarantineVolumeFn(dn, vid, readOnly)
+	if readOnly {
+		t.quarantineLock.Lock()
+		if v, ok := t.quarantinedVolumeIds.Load(q); ok {
+			state := v.(quarantinedVolumeState)
+			state.marking = false
+			state.enforced = true
+			t.quarantinedVolumeIds.Store(q, state)
+		} else if keep, released := t.quarantineMarkReleases[q]; released {
+			reopen = !keep
+		}
+		delete(t.quarantineMarkReleases, q)
+		t.quarantineLock.Unlock()
+	}
+	return true, reopen, err
 }
 
 // releaseQuarantineWritable pushes the writable mark and re-arms the record
@@ -209,7 +280,11 @@ func (t *Topology) sendQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bo
 func (t *Topology) releaseQuarantineWritable(dn *DataNode, vid needle.VolumeId) {
 	unlock := t.lockQuarantinePush(quarantinedVolume{dn.Id(), vid})
 	defer unlock()
-	if _, err := t.sendQuarantine(dn, vid, false); err != nil {
+	t.sendQuarantineWritable(dn, vid)
+}
+
+func (t *Topology) sendQuarantineWritable(dn *DataNode, vid needle.VolumeId) {
+	if _, _, err := t.sendQuarantine(dn, vid, false); err != nil {
 		t.restoreQuarantineRecord(dn, vid)
 	}
 }
@@ -299,42 +374,62 @@ func (t *Topology) enforceQuarantine(dn *DataNode, vi storage.VolumeInfo) storag
 		return vi
 	}
 	state := v.(quarantinedVolumeState)
-	if !state.enforced {
+	// Once the mark is pushed a report that reads like it, read-only but
+	// taking deletes, may be the mark itself. Any other report is the
+	// server's own: writable after a restart, volume.mark or a vacuum
+	// reopening the copy, or frozen harder by a mark that refuses deletes too.
+	if !(state.enforced || state.marking) || !vi.ReadOnly || !vi.ReadOnlyCanDelete {
 		state.reported = vi.ReadOnly
 	}
-	if t.QuarantineVolumeFn == nil || (state.enforced && vi.ReadOnly) {
-		t.quarantinedVolumeIds.Store(q, state)
-		t.quarantineLock.Unlock()
+	// stored before any push: a report arriving while it runs is newer
+	t.quarantinedVolumeIds.Store(q, state)
+	t.quarantineLock.Unlock()
+	// A copy its server already holds read-only takes no writes, and the
+	// mark, which still takes deletes, would relax a stricter one.
+	if t.QuarantineVolumeFn == nil || vi.ReadOnly {
 		return vi
 	}
-	t.quarantineLock.Unlock()
 
-	// The mark never landed on the server, or the server lost it (restart,
-	// manual unquarantine); push it while the conflict stands. The call is
-	// remote, so it runs outside the lock.
-	pushed, err := t.pushQuarantine(dn, vi.Id, true)
-	if pushed && err == nil {
-		state.enforced = true
-	}
-	t.quarantineLock.Lock()
-	cur, still := t.quarantinedVolumeIds.Load(q)
-	if still {
-		latest := cur.(quarantinedVolumeState)
-		if !latest.enforced {
-			latest.reported = state.reported
-		}
-		latest.enforced = latest.enforced || state.enforced
-		t.quarantinedVolumeIds.Store(q, latest)
-		t.quarantineLock.Unlock()
-		return vi
-	}
-	t.quarantineLock.Unlock()
-	if state.enforced && !state.reported {
-		// The conflict resolved while the push was in flight; leave the
-		// server consistent with the released layout.
-		t.releaseQuarantineWritable(dn, vi.Id)
-	}
+	// The server holds the copy writable: the mark never landed, or the
+	// server lost it (restart, manual unquarantine); push it while the
+	// conflict stands. The call is remote, so it runs outside the lock.
+	t.pushQuarantine(dn, vi.Id)
 	return vi
+}
+
+// SetVolumeWritable applies a volume server's own word that its copy of vid
+// takes writes again, as a vacuum sends after its commit. A quarantined copy
+// keeps its layout mark, and a release restores the flag; the heartbeat that
+// repeats it marks the server again.
+func (t *Topology) SetVolumeWritable(vl *VolumeLayout, dn *DataNode, vid needle.VolumeId) {
+	t.quarantineLock.Lock()
+	defer t.quarantineLock.Unlock()
+	q := quarantinedVolume{dn.Id(), vid}
+	if v, ok := t.quarantinedVolumeIds.Load(q); ok {
+		state := v.(quarantinedVolumeState)
+		state.reported = false
+		t.quarantinedVolumeIds.Store(q, state)
+		dn.SetVolumeReadOnly(vid, false)
+		return
+	}
+	vl.SetVolumeWritable(dn, vid)
+}
+
+// SetVolumeReadOnly applies a volume server's own word that its copy of vid
+// takes no writes, as an encode sends when it freezes its source. A
+// quarantined copy keeps that flag for its release, unless it can be the
+// master's own mark, which takes deletes, calling back while it is pushed.
+func (t *Topology) SetVolumeReadOnly(vl *VolumeLayout, dn *DataNode, vid needle.VolumeId, canDelete bool) {
+	t.quarantineLock.Lock()
+	defer t.quarantineLock.Unlock()
+	q := quarantinedVolume{dn.Id(), vid}
+	if v, ok := t.quarantinedVolumeIds.Load(q); ok {
+		if state := v.(quarantinedVolumeState); !state.marking || !canDelete {
+			state.reported = true
+			t.quarantinedVolumeIds.Store(q, state)
+		}
+	}
+	vl.SetVolumeReadOnly(dn, vid)
 }
 
 func NewTopology(id string, seq sequence.Sequencer, volumeSizeLimit uint64, pulse int, replicationAsMin bool) *Topology {
@@ -352,9 +447,11 @@ func NewTopology(id string, seq sequence.Sequencer, volumeSizeLimit uint64, puls
 	t.replicationAsMin = replicationAsMin
 
 	t.Sequence = seq
+	t.fileIdCeilingBy = strconv.FormatUint(rand.Uint64(), 36)
 
 	t.chanFullVolumes = make(chan storage.VolumeInfo)
 	t.chanCrowdedVolumes = make(chan storage.VolumeInfo)
+	t.writableChanges = newWritableChanges()
 
 	t.allocationDeferral.Store(-1)
 
@@ -467,11 +564,32 @@ func (t *Topology) IsChildLocked() (bool, error) {
 // does not retroactively flip into "warming up" state — there is no prior
 // topology to wait for on a bootstrap.
 func (t *Topology) SetLastLeaderChangeTime(ts time.Time) {
+	t.dropOwnFileIdCeiling()
+	// Before the new time, so the new warm-up cannot read as done.
+	t.warmupLock.Lock()
+	t.warmupDone.Store(false)
+	t.warmupTerm++
+	t.warmupReports = make(map[string]WarmupReport)
+	t.warmupExpected, t.warmupPending = nil, 0
+	t.warmupLock.Unlock()
 	hadVolumes := t.GetMaxVolumeId() > 0
 	t.lastLeaderChangeTimeLock.Lock()
 	defer t.lastLeaderChangeTimeLock.Unlock()
 	t.lastLeaderChangeTime = ts
 	t.hadVolumesAtLeaderChange = hadVolumes
+}
+
+// dropOwnFileIdCeiling gives up the ceiling this master recorded last: a master
+// that records nothing may have led since and handed ids out below it. The next
+// assignment records a new ceiling, past every one recorded so far, and the
+// servers' next reports count as their first. It runs in the raft leader change
+// callback, so it takes no lock a raft command is held under.
+func (t *Topology) dropOwnFileIdCeiling() {
+	if ceiling := t.fileIdCeiling.Load(); ceiling > 0 {
+		t.Sequence.SetMax(ceiling - 1)
+	}
+	t.ownFileIdCeiling.Store(0)
+	t.fileKeyReporters.Clear()
 }
 
 // GetLastLeaderChangeTime returns the time of the most recent leader transition.
@@ -484,6 +602,8 @@ func (t *Topology) GetLastLeaderChangeTime() time.Time {
 // IsWarmingUp returns true if the master recently became leader and may not yet
 // have a complete topology. After a leader change or restart, volume servers need
 // up to WarmupPulseMultiplier heartbeat intervals to reconnect and report their volumes.
+// It ends early once the volume servers named by ExpectWarmupReports have all
+// reported; InWarmupWindow still covers the whole window.
 // Returns false on a fresh cluster start — i.e. when no volumes existed at the
 // time of the leader change — since there is no prior topology state to wait for.
 // Checking the *live* MaxVolumeId here would make a bootstrapping cluster flip
@@ -491,6 +611,15 @@ func (t *Topology) GetLastLeaderChangeTime() time.Time {
 // 15-second window of spurious Unavailable errors on AssignVolume for workloads
 // that start writing immediately (see #8777).
 func (t *Topology) IsWarmingUp() bool {
+	return t.InWarmupWindow() && !t.warmupDone.Load()
+}
+
+// InWarmupWindow reports whether the leader change was less than a warm-up
+// window ago, whether or not the warm-up ended early: until then a volume or a
+// data center the topology does not know may still belong to a server that
+// was not waited for, one that holds nothing or that the previous leader had
+// not told about, and has not reported yet.
+func (t *Topology) InWarmupWindow() bool {
 	t.lastLeaderChangeTimeLock.RLock()
 	lastChange := t.lastLeaderChangeTime
 	hadVolumes := t.hadVolumesAtLeaderChange
@@ -499,6 +628,124 @@ func (t *Topology) IsWarmingUp() bool {
 		return false
 	}
 	return time.Since(lastChange) < t.WarmupDuration()
+}
+
+// RemainingWarmupWindow returns how much of the warm-up window is left, or 0
+// outside it.
+func (t *Topology) RemainingWarmupWindow() time.Duration {
+	if !t.InWarmupWindow() {
+		return 0
+	}
+	remaining := t.WarmupDuration() - time.Since(t.GetLastLeaderChangeTime())
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
+// WarmupReport is what a volume server's heartbeat settles for the warm-up.
+type WarmupReport uint8
+
+const (
+	// WarmupVolumes: its full volume list was applied.
+	WarmupVolumes WarmupReport = 1 << iota
+	// WarmupEcShards: its full ec shard list was applied.
+	WarmupEcShards
+
+	warmupReportedBoth = WarmupVolumes | WarmupEcShards
+)
+
+// WarmupTerm returns the leader change the warm-up in progress belongs to,
+// for ExpectWarmupReports.
+func (t *Topology) WarmupTerm() uint64 {
+	t.warmupLock.Lock()
+	defer t.warmupLock.Unlock()
+	return t.warmupTerm
+}
+
+// ExpectWarmupReports names the volume servers the warm-up of leader change
+// term waits for: the warm-up ends early once each of them has reported both
+// its full volume list and its full ec shard list, whether before or after
+// this call. It is ignored once another leader change has happened.
+func (t *Topology) ExpectWarmupReports(term uint64, servers []string) {
+	if len(servers) == 0 {
+		return
+	}
+	t.warmupLock.Lock()
+	defer t.warmupLock.Unlock()
+	if term != t.warmupTerm || t.warmupReports == nil {
+		return
+	}
+	t.warmupExpected = make(map[string]struct{}, len(servers))
+	t.warmupPending = 0
+	for _, server := range servers {
+		key := pb.ServerAddress(server).ToHttpAddress()
+		if _, dup := t.warmupExpected[key]; dup {
+			continue
+		}
+		t.warmupExpected[key] = struct{}{}
+		if t.warmupReports[key] != warmupReportedBoth {
+			t.warmupPending++
+		}
+	}
+	t.settleWarmupLocked()
+}
+
+// NoteWarmupReport records what a heartbeat through dn settled, for the
+// warm-up of leader change term, the one in progress when the heartbeat's
+// lists were applied: lists applied before a leader change do not count for
+// the warm-up after it, even when they are noted after it, and nothing
+// reported through a node being unregistered counts.
+func (t *Topology) NoteWarmupReport(term uint64, dn *DataNode, report WarmupReport) {
+	if !t.IsWarmingUp() {
+		return
+	}
+	key := pb.ServerAddress(dn.Url()).ToHttpAddress()
+	t.warmupLock.Lock()
+	defer t.warmupLock.Unlock()
+	if term != t.warmupTerm || dn.retiredFromWarmup || t.warmupReports == nil {
+		return
+	}
+	before := t.warmupReports[key]
+	after := before | report
+	t.warmupReports[key] = after
+	if t.warmupExpected == nil || before == warmupReportedBoth || after != warmupReportedBoth {
+		return
+	}
+	if _, expected := t.warmupExpected[key]; expected {
+		t.warmupPending--
+		t.settleWarmupLocked()
+	}
+}
+
+// retireFromWarmup drops what was reported through dn as it is unregistered,
+// and counts nothing reported through it from then on: its volumes leave the
+// topology, also those a server reconnecting meanwhile applies to it, so the
+// warm-up waits for a report through the node the server registers next.
+func (t *Topology) retireFromWarmup(dn *DataNode) {
+	key := pb.ServerAddress(dn.Url()).ToHttpAddress()
+	t.warmupLock.Lock()
+	defer t.warmupLock.Unlock()
+	dn.retiredFromWarmup = true
+	if t.warmupReports == nil {
+		return
+	}
+	before := t.warmupReports[key]
+	delete(t.warmupReports, key)
+	if t.warmupExpected == nil || before != warmupReportedBoth {
+		return
+	}
+	if _, expected := t.warmupExpected[key]; expected {
+		t.warmupPending++
+	}
+}
+
+func (t *Topology) settleWarmupLocked() {
+	if t.warmupExpected == nil || t.warmupPending > 0 || t.warmupDone.Load() {
+		return
+	}
+	t.warmupDone.Store(true)
+	glog.V(0).Infof("warm-up done: the %d volume servers it waited for have reported", len(t.warmupExpected))
 }
 
 // WarmupDuration returns the configured warmup duration based on pulse interval.
@@ -511,11 +758,7 @@ func (t *Topology) RemainingWarmupDuration() time.Duration {
 	if !t.IsWarmingUp() {
 		return 0
 	}
-	remaining := t.WarmupDuration() - time.Since(t.GetLastLeaderChangeTime())
-	if remaining < 0 {
-		return 0
-	}
-	return remaining
+	return t.RemainingWarmupWindow()
 }
 
 func (t *Topology) IsLeader() bool {
@@ -551,24 +794,47 @@ func (t *Topology) IsLeaderAndCanRead() bool {
 	}
 }
 
+var raftWaitTimeout = 2 * time.Minute
+
 func (t *Topology) DoBarrier() bool {
 	t.barrierLock.Lock()
 	defer t.barrierLock.Unlock()
-	if t.barrierDone {
+	term := t.HashicorpRaft.CurrentTerm()
+	if t.barrierDone && t.barrierTerm == term {
 		return true
 	}
 
 	glog.V(0).Infof("raft do barrier")
-	barrier := t.HashicorpRaft.Barrier(2 * time.Minute)
-	if err := barrier.Error(); err != nil {
+	deadline := time.Now().Add(raftWaitTimeout)
+	barrier := t.HashicorpRaft.Barrier(raftWaitTimeout)
+	if err := waitRaftFuture(barrier, time.Until(deadline)); err != nil {
 		glog.Errorf("failed to wait for barrier, error %s", err)
 		return false
-
+	}
+	if now := t.HashicorpRaft.CurrentTerm(); now != term {
+		glog.Warningf("raft term moved from %d to %d during the barrier", term, now)
+		return false
 	}
 
 	t.barrierDone = true
+	t.barrierTerm = term
 	glog.V(0).Infof("raft do barrier success")
 	return true
+}
+
+// waitRaftFuture bounds the wait on a future that raft has already queued:
+// the timeout given to Barrier or Apply only covers queueing it.
+func waitRaftFuture(future hashicorpRaft.Future, timeout time.Duration) error {
+	done := make(chan error, 1)
+	go func() { done <- future.Error() }()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("raft did not respond within %v", timeout)
+	}
 }
 
 func (t *Topology) BarrierReset() {
@@ -693,8 +959,8 @@ func (t *Topology) NextVolumeId() (needle.VolumeId, error) {
 		if err != nil {
 			return 0, fmt.Errorf("failed marshal NewMaxVolumeIdCommand: %+v", err)
 		}
-		if future := t.HashicorpRaft.Apply(b, time.Second); future.Error() != nil {
-			return 0, future.Error()
+		if err := waitRaftFuture(t.HashicorpRaft.Apply(b, time.Second), raftWaitTimeout); err != nil {
+			return 0, err
 		}
 	}
 	return next, nil
@@ -707,11 +973,25 @@ const DefaultNeedleSizeEstimate uint64 = 1024 * 1024 // 1 MB
 func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption, volumeLayout *VolumeLayout, expectedDataSize uint64) (fileId string, count uint64, volumeLocationList *VolumeLocationList, shouldGrow bool, err error) {
 	var vid needle.VolumeId
 	vid, count, volumeLocationList, shouldGrow, err = volumeLayout.PickForWrite(requestedCount, option)
+	// Its volumes are about to be deleted: a write placed there is lost, and a
+	// grow queued for it would recreate the collection after the delete.
+	if c, found := t.FindCollection(option.Collection); found && c.isDeleting() {
+		return "", 0, nil, false, fmt.Errorf("collection %q is being deleted", option.Collection)
+	}
 	if err != nil {
 		return "", 0, nil, shouldGrow, fmt.Errorf("failed to find writable volumes for collection:%s replication:%s ttl:%s error: %v", option.Collection, option.ReplicaPlacement.String(), option.Ttl.String(), err)
 	}
 	if volumeLocationList == nil || volumeLocationList.Length() == 0 {
 		return "", 0, nil, shouldGrow, fmt.Errorf("%s available for collection:%s replication:%s ttl:%s", NoWritableVolumes, option.Collection, option.ReplicaPlacement.String(), option.Ttl.String())
+	}
+	nextFileId, err := t.nextFileId(requestedCount)
+	if err != nil {
+		return "", 0, nil, shouldGrow, fmt.Errorf("record file ids as handed out: %w", err)
+	}
+	if _, counted := t.Sequence.(*sequence.MemorySequencer); !counted {
+		// an id made from the clock reserves none after it: the next one
+		// can be this one plus one
+		count = 1
 	}
 	// Track estimated assigned bytes to spread load between heartbeats. A flat
 	// fallback overcharges a small-file workload enough to mark near-empty
@@ -728,15 +1008,165 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	if volumeLayout.RecordAssign(vid, int64(pendingBytes)) {
 		volumeLayout.AdjustActiveVolumeCountForFull(vid)
 	}
-	nextFileId := t.Sequence.NextFileId(requestedCount)
 	fileId = needle.NewFileId(vid, nextFileId, rand.Uint32()).String()
 	return fileId, count, volumeLocationList, shouldGrow, nil
+}
+
+// fileIdCeilingStep is how many file ids are recorded as handed out at a time,
+// and so the most a change of master leaves unused.
+const fileIdCeilingStep = 1 << 20
+
+// nextFileId returns the first of count file ids to hand out.
+//
+// The sequence lives in memory, and a master that takes over learns from the
+// volume servers only the largest needle id written. The ids of uploads that
+// have not landed are above it: counting on from there hands them out a second
+// time, to an upload that then shares a needle id with another. So a master
+// records through raft how far it may hand ids out before it does, and every
+// master moves its sequence past what another one recorded.
+//
+// An id is handed out only when it was drawn under a ceiling this master
+// recorded itself and still holds after the draw. Recording one applies
+// whatever the masters before it recorded first, so an id drawn after that is
+// past all of theirs; one drawn before is not, nor one drawn before a leader
+// change gave the ceiling up, and is dropped.
+func (t *Topology) nextFileId(count uint64) (uint64, error) {
+	if _, counted := t.Sequence.(*sequence.MemorySequencer); !counted {
+		// ids made from the clock are not handed out twice
+		return t.Sequence.NextFileId(count), nil
+	}
+	if count > math.MaxUint32 {
+		return 0, fmt.Errorf("cannot hand out %d file ids at once", count)
+	}
+	for {
+		ceiling, own := t.fileIdCeiling.Load(), t.ownFileIdCeiling.Load()
+		id := t.Sequence.NextFileId(count)
+		if id > fileIdLimit-2*count-fileIdCeilingStep {
+			return 0, fmt.Errorf("file ids are used up at %d", id)
+		}
+		if own != 0 && own == ceiling && id+count <= ceiling && t.ownFileIdCeiling.Load() == own {
+			return id, nil
+		}
+		// past the dropped draw and the next one, however large count is
+		if err := t.recordFileIdCeiling(ceiling, id+2*count+fileIdCeilingStep); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// recordFileIdCeiling records through raft that the file ids below ceiling may
+// be in use, unless the recorded ceiling is no longer the one the caller saw:
+// another assignment or another master moved it meanwhile, and the caller
+// draws again to see where it stands.
+func (t *Topology) recordFileIdCeiling(seen, ceiling uint64) error {
+	t.fileIdCeilingLock.Lock()
+	defer t.fileIdCeilingLock.Unlock()
+	if t.fileIdCeiling.Load() != seen {
+		return nil
+	}
+
+	command := NewMaxVolumeIdCommand(t.GetMaxVolumeId(), t.GetTopologyId())
+	command.FileIdCeiling = ceiling
+	command.FileIdCeilingBy = t.fileIdCeilingBy
+	t.ownFileIdCeiling.Store(ceiling)
+
+	t.RaftServerAccessLock.RLock()
+	defer t.RaftServerAccessLock.RUnlock()
+	var err error
+	if t.RaftServer != nil {
+		_, err = t.RaftServer.Do(command)
+	} else if t.HashicorpRaft != nil {
+		var b []byte
+		if b, err = json.Marshal(command); err == nil {
+			err = t.HashicorpRaft.Apply(b, time.Second).Error()
+		}
+	}
+	if err != nil {
+		t.ownFileIdCeiling.Store(0)
+		return err
+	}
+	t.RaiseFileIdCeiling(ceiling, t.fileIdCeilingBy)
+	return nil
+}
+
+// RaiseFileIdCeiling applies a ceiling recorded through raft: no master hands
+// out a file id at or past it without recording a higher one first. A master
+// that did not record it itself, or did before it restarted, moves its
+// sequence up to it, which is where it goes on from when it takes over.
+func (t *Topology) RaiseFileIdCeiling(ceiling uint64, by string) {
+	if ceiling == 0 {
+		return
+	}
+	if ceiling > fileIdLimit {
+		// recorded by a master that followed an out-of-range report
+		glog.Warningf("ignore file id ceiling %d recorded by %q: past %d", ceiling, by, uint64(fileIdLimit))
+		return
+	}
+	others := by == "" || by != t.fileIdCeilingBy
+	// before the ceiling is published, so no draw under it comes from below
+	if others || t.ownFileIdCeiling.Load() != ceiling {
+		t.Sequence.SetMax(ceiling - 1)
+	}
+	if others {
+		raiseFileIdCeiling(&t.othersFileIdCeiling, ceiling)
+	}
+	raiseFileIdCeiling(&t.fileIdCeiling, ceiling)
+}
+
+func raiseFileIdCeiling(v *atomic.Uint64, ceiling uint64) {
+	for {
+		recorded := v.Load()
+		if ceiling <= recorded || v.CompareAndSwap(recorded, ceiling) {
+			return
+		}
+	}
+}
+
+// unrecordedFileIdMargin is how far past a reported needle id the sequence
+// goes on when the id shows that file ids were handed out without a record.
+const unrecordedFileIdMargin = 1 << 24
+
+// fileIdLimit is where the file ids a master hands out end. Neither sequencer
+// gets there: snowflake ids are positive int64s, and counting to it takes
+// centuries. A needle id at or past it was written under a fid the client made
+// up, or read from a corrupt index, and following it would use the ids up.
+const fileIdLimit = 1 << 63
+
+// ReportMaxFileKey takes the largest needle id a volume server holds. One at
+// or past the recorded ceiling was handed out by a master that kept no record,
+// as the masters did before the ceiling existed, and so may others above it
+// that have not landed: the sequence goes on a margin past it. On a server's
+// first report since the leader changed, only the ceilings other masters
+// recorded count: the one this master recorded since may already have passed
+// ids that a master in between, or before it took over, handed out.
+func (t *Topology) ReportMaxFileKey(reporter string, key uint64) {
+	// following one this close to the limit would leave no ids to hand out
+	if limit := uint64(fileIdLimit - unrecordedFileIdMargin - 2*fileIdCeilingStep); key >= limit {
+		if prev, seen := t.ignoredFileKeys.Swap(reporter, key); !seen || prev.(uint64) != key {
+			glog.Warningf("ignore max file key %d reported by volume server %s: past %d, a needle id no master hands out", key, reporter, limit)
+		}
+		return
+	}
+	ceiling := t.fileIdCeiling.Load()
+	if _, known := t.fileKeyReporters.LoadOrStore(reporter, struct{}{}); !known {
+		ceiling = t.othersFileIdCeiling.Load()
+	}
+	if key > 0 && key >= ceiling {
+		key += unrecordedFileIdMargin
+	}
+	t.Sequence.SetMax(key)
+}
+
+// FileIdCeiling returns the end of the file ids recorded as handed out.
+func (t *Topology) FileIdCeiling() uint64 {
+	return t.fileIdCeiling.Load()
 }
 
 func (t *Topology) GetVolumeLayout(collectionName string, rp *super_block.ReplicaPlacement, ttl *needle.TTL, diskType types.DiskType) *VolumeLayout {
 	return t.collectionMap.Get(collectionName, func() interface{} {
 		c := NewCollection(collectionName, t.volumeSizeLimit, t.replicationAsMin)
 		c.maxWritableVolumes = t.maxWritableVolumes
+		c.writableChanges = t.writableChanges
 		return c
 	}).(*Collection).GetOrCreateVolumeLayout(rp, ttl, diskType)
 }
@@ -777,11 +1207,32 @@ func (t *Topology) DecayQuietVolumeSizes() {
 	}
 }
 
+func (s *VolumeLayoutStats) Add(other VolumeLayoutStats) {
+	s.TotalSize += other.TotalSize
+	s.UsedSize += other.UsedSize
+	s.LogicalUsedSize += other.LogicalUsedSize
+	s.FileCount += other.FileCount
+}
+
 // CollectionVolumeStats aggregates stats across all volume layouts and EC
 // volumes of one collection, or across every collection when collectionName is
 // empty.
 func (t *Topology) CollectionVolumeStats(collectionName string) *VolumeLayoutStats {
 	ret := &VolumeLayoutStats{}
+	for _, stats := range t.volumeStatsByCollection(collectionName) {
+		ret.Add(stats)
+	}
+	return ret
+}
+
+// VolumeStatsByCollection is CollectionVolumeStats of every collection, from
+// one walk of the topology.
+func (t *Topology) VolumeStatsByCollection() map[string]VolumeLayoutStats {
+	return t.volumeStatsByCollection("")
+}
+
+func (t *Topology) volumeStatsByCollection(collectionName string) map[string]VolumeLayoutStats {
+	ret := make(map[string]VolumeLayoutStats)
 	var collections []*Collection
 	if collectionName == "" {
 		for _, c := range t.collectionMap.Items() {
@@ -791,21 +1242,19 @@ func (t *Topology) CollectionVolumeStats(collectionName string) *VolumeLayoutSta
 		collections = append(collections, c)
 	}
 	for _, c := range collections {
+		stats := ret[c.Name]
 		for _, vl := range c.GetAllVolumeLayouts() {
-			stats := vl.Stats()
-			ret.TotalSize += stats.TotalSize
-			ret.UsedSize += stats.UsedSize
-			ret.LogicalUsedSize += stats.LogicalUsedSize
-			ret.FileCount += stats.FileCount
+			stats.Add(*vl.Stats())
 		}
+		ret[c.Name] = stats
 	}
 	// EC volumes live outside collectionMap, so a collection whose volumes are
 	// all encoded has no layout left to report them
-	ecStats := t.CollectionEcVolumeStats(collectionName)
-	ret.TotalSize += ecStats.TotalSize
-	ret.UsedSize += ecStats.UsedSize
-	ret.LogicalUsedSize += ecStats.LogicalUsedSize
-	ret.FileCount += ecStats.FileCount
+	for name, ecStats := range t.ecVolumeStatsByCollection(collectionName) {
+		stats := ret[name]
+		stats.Add(ecStats)
+		ret[name] = stats
+	}
 	return ret
 }
 
@@ -814,7 +1263,11 @@ func (t *Topology) ListCollections(includeNormalVolumes, includeEcVolumes bool) 
 
 	if includeNormalVolumes {
 		for _, c := range t.collectionMap.Items() {
-			found[c.(*Collection).Name] = true
+			// A grow request publishes its collection before its first volume
+			// registers, and one that fails leaves it empty.
+			if len(c.(*Collection).GetAllVolumeLayouts()) > 0 {
+				found[c.(*Collection).Name] = true
+			}
 		}
 	}
 
@@ -848,12 +1301,14 @@ func (t *Topology) DeleteCollection(collectionName string) {
 	// the node's held and servable digests apart forever, and the master asks
 	// for the full volume list on every heartbeat from then on.
 	// Unpublish first so a racing registration re-resolves into a fresh collection.
-	collection, found := t.collectionMap.Delete(collectionName)
+	deleted, found := t.collectionMap.Delete(collectionName)
 	if !found {
 		return
 	}
+	collection := deleted.(*Collection)
+	collection.drop()
 	var vids []needle.VolumeId
-	for _, vl := range collection.(*Collection).GetAllVolumeLayouts() {
+	for _, vl := range collection.GetAllVolumeLayouts() {
 		vids = append(vids, vl.ListVids()...)
 		vl.releaseLookupOwnership()
 	}
@@ -870,7 +1325,7 @@ func (t *Topology) DeleteLayout(collectionName string, rp *super_block.ReplicaPl
 	}
 	collection.DeleteVolumeLayout(rp, ttl, diskType)
 	if len(collection.storageType2VolumeLayout.Items()) == 0 {
-		t.DeleteCollection(collectionName)
+		t.deleteEmptyCollection(collection)
 	}
 }
 
@@ -878,15 +1333,7 @@ func (t *Topology) RegisterVolumeLayout(v storage.VolumeInfo, dn *DataNode) {
 	diskType := types.ToDiskType(v.DiskType)
 	for {
 		vl := t.GetVolumeLayout(v.Collection, v.ReplicaPlacement, v.Ttl, diskType)
-		// RegisterVolume reads the quarantine record and marks under
-		// accessLock; holding quarantineLock keeps that pair serialized with
-		// releaseResolvedQuarantine's clear-and-delete.
-		t.quarantineLock.Lock()
-		registered := vl.RegisterVolume(&v, dn, func(n *DataNode) bool {
-			return t.isQuarantined(n, v.Id)
-		})
-		t.quarantineLock.Unlock()
-		if registered {
+		if t.registerVolume(vl, &v, dn) {
 			// RegisterVolume rebuilds only the read-only flags, so a
 			// location list recreated flagless would pass the writable
 			// check before the next heartbeat re-measures the volume.
@@ -903,6 +1350,32 @@ func (t *Topology) RegisterVolumeLayout(v storage.VolumeInfo, dn *DataNode) {
 	}
 }
 
+// registerVolume records dn's copy of v in vl with the quarantine marks folded
+// in. A copy registering beside EC shards of its id is quarantined in the
+// same step, so it never reaches the writable list and no release pass can
+// see its record before the copy is in a layout.
+func (t *Topology) registerVolume(vl *VolumeLayout, v *storage.VolumeInfo, dn *DataNode) bool {
+	ecCollection, conflict := "", false
+	// RegisterVolume reads the quarantine record and marks under accessLock;
+	// holding quarantineLock keeps that pair serialized with
+	// releaseResolvedQuarantine's clear-and-delete.
+	t.quarantineLock.Lock()
+	if !t.isQuarantined(dn, v.Id) {
+		if collection, held := t.ecShardsHeld(v.Id); held {
+			t.quarantinedVolumeIds.Store(quarantinedVolume{dn.Id(), v.Id}, quarantinedVolumeState{reported: v.ReadOnly})
+			ecCollection, conflict = collection, true
+		}
+	}
+	registered := vl.RegisterVolume(v, dn, func(n *DataNode) bool {
+		return t.isQuarantined(n, v.Id)
+	})
+	t.quarantineLock.Unlock()
+	if conflict {
+		logEcShardConflict(*v, dn, ecCollection)
+	}
+	return registered
+}
+
 func (t *Topology) flagDuplicateVolumeIdAsync(v storage.VolumeInfo, dn *DataNode) {
 	t.duplicateFlagChecks.Add(1)
 	go func() {
@@ -911,12 +1384,26 @@ func (t *Topology) flagDuplicateVolumeIdAsync(v storage.VolumeInfo, dn *DataNode
 	}()
 }
 
+// flagRegularCopiesAsync runs the duplicate check for every regular copy of
+// vid, for a conflicting holder that registers outside the volume layouts.
+func (t *Topology) flagRegularCopiesAsync(vid needle.VolumeId) {
+	for _, item := range t.collectionMap.Items() {
+		for _, vl := range item.(*Collection).GetAllVolumeLayouts() {
+			for _, n := range vl.Lookup(vid) {
+				if vi, err := n.GetVolumesById(vid); err == nil {
+					t.flagDuplicateVolumeIdAsync(vi, n)
+				}
+			}
+		}
+	}
+}
+
 // flagDuplicateVolumeId reports and quarantines v.Id when another data node
-// already serves it under a different layout key. It runs after registration
-// so a legitimate same-node move (disk type or collection change) settles
-// first and does not trip it. Every copy across the conflicting layouts is
-// quarantined: either could be the impostor, and arrival order must not
-// decide which copy stays writable.
+// already serves it under a different layout key or as EC shards. It runs
+// after registration so a legitimate same-node move (disk type or collection
+// change) settles first and does not trip it. Every regular copy across the
+// conflicting layouts is quarantined: either could be the impostor, and
+// arrival order must not decide which copy stays writable.
 func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 	// Every pass ends with a release: a conflict could resolve between the
 	// scan below and the marks, and a check finding no hits is also the retry
@@ -934,46 +1421,36 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 	if own == nil || !own.HasDataNode(v.Id, dn) {
 		return
 	}
-	stats.MasterDuplicateVolumeIds.WithLabelValues(v.Collection, v.Id.String()).Inc()
-	var otherKeys []string
-	for _, h := range hits {
-		otherKeys = append(otherKeys, h.layoutKey())
+	ecOnly := len(hits) == 1 && hits[0].vl == nil
+	if !ecOnly {
+		stats.MasterDuplicateVolumeIds.WithLabelValues(v.Collection, v.Id.String()).Inc()
+		var otherKeys []string
+		for _, h := range hits {
+			otherKeys = append(otherKeys, h.layoutKey())
+		}
+		glog.Errorf("duplicate volume id %d: %s reports it under %s but other data nodes also serve it under %s; marking all copies read-only", v.Id, dn.Id(), volumeLayoutKey(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType)), strings.Join(otherKeys, ", "))
 	}
-	glog.Errorf("duplicate volume id %d: %s reports it under %s but other data nodes also serve it under %s; marking all copies read-only", v.Id, dn.Id(), volumeLayoutKey(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType)), strings.Join(otherKeys, ", "))
 	quarantine := func(n *DataNode, vl *VolumeLayout) {
 		q := quarantinedVolume{n.Id(), v.Id}
+		t.quarantineLock.Lock()
 		reported := false
 		if vi, err := n.GetVolumesById(v.Id); err == nil {
 			reported = vi.ReadOnly
 		}
-		t.quarantineLock.Lock()
-		t.quarantinedVolumeIds.LoadOrStore(q, quarantinedVolumeState{reported: reported})
+		_, loaded := t.quarantinedVolumeIds.LoadOrStore(q, quarantinedVolumeState{reported: reported})
 		if vl != nil {
 			vl.SetVolumeQuarantined(n, v.Id)
 		}
 		t.quarantineLock.Unlock()
-		if t.QuarantineVolumeFn == nil {
+		// every shard registration rechecks; report the record's creation only
+		if ecOnly && !loaded {
+			logEcShardConflict(v, n, hits[0].collection)
+		}
+		if t.QuarantineVolumeFn == nil || reported {
+			// enforceQuarantine pushes once the server reports it writable
 			return
 		}
-		pushed, err := t.pushQuarantine(n, v.Id, true)
-		if err != nil {
-			return
-		}
-		t.quarantineLock.Lock()
-		val, ok := t.quarantinedVolumeIds.Load(q)
-		if ok {
-			state := val.(quarantinedVolumeState)
-			state.enforced = state.enforced || pushed
-			t.quarantinedVolumeIds.Store(q, state)
-			t.quarantineLock.Unlock()
-			return
-		}
-		t.quarantineLock.Unlock()
-		if pushed && !reported {
-			// The conflict resolved while the push was in flight; leave the
-			// server consistent with the released layout.
-			t.releaseQuarantineWritable(n, v.Id)
-		}
+		t.pushQuarantine(n, v.Id)
 	}
 	quarantine(dn, own)
 	for _, h := range hits {
@@ -981,6 +1458,17 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 			quarantine(n, h.vl)
 		}
 	}
+}
+
+// logEcShardConflict reports a regular copy newly quarantined beside EC shards
+// of its id. Only a writable copy could have taken writes the shards lack; a
+// read-only one is what an encode holds until it deletes its source.
+func logEcShardConflict(v storage.VolumeInfo, dn *DataNode, ecCollection string) {
+	if v.ReadOnly {
+		glog.V(1).Infof("volume id %d: %s holds a read-only regular copy in collection %q beside EC shards in collection %q; keeping it read-only", v.Id, dn.Id(), v.Collection, ecCollection)
+		return
+	}
+	glog.Warningf("volume id %d: %s reports a writable regular copy in collection %q beside EC shards in collection %q; marking it read-only", v.Id, dn.Id(), v.Collection, ecCollection)
 }
 
 // releaseResolvedQuarantine lifts read-only marks once the conflicting copy
@@ -1018,9 +1506,15 @@ func (t *Topology) releaseResolvedQuarantine(vid needle.VolumeId) {
 			vl.SetReplicaReadOnlyFlag(dn, vid, true)
 		} else {
 			vl.SetVolumeWritable(dn, vid)
-			if state.enforced && t.QuarantineVolumeFn != nil {
+			if state.enforced && !state.marking && t.QuarantineVolumeFn != nil {
 				writablePushes = append(writablePushes, dn)
 			}
+		}
+		if state.marking {
+			if t.quarantineMarkReleases == nil {
+				t.quarantineMarkReleases = make(map[quarantinedVolume]bool)
+			}
+			t.quarantineMarkReleases[q] = state.reported
 		}
 		t.quarantinedVolumeIds.Delete(key)
 		return true
@@ -1068,7 +1562,8 @@ func (t *Topology) findQuarantinedVolume(dnId NodeId, vid needle.VolumeId) (*Dat
 }
 
 // duplicateHit is one layout that holds v.Id on data nodes other than the
-// reporter's.
+// reporter's, or, with no layout, the EC shards of v.Id. Shard holders are
+// not regular volumes, so that hit names no nodes to mark.
 type duplicateHit struct {
 	collection string
 	vl         *VolumeLayout
@@ -1076,6 +1571,9 @@ type duplicateHit struct {
 }
 
 func (h duplicateHit) layoutKey() string {
+	if h.vl == nil {
+		return fmt.Sprintf("ec shards collection=%q", h.collection)
+	}
 	return volumeLayoutKey(h.collection, h.vl.rp, h.vl.ttl, h.vl.diskType)
 }
 
@@ -1089,7 +1587,9 @@ func ttlEqual(a, b *needle.TTL) bool {
 
 // findDuplicateVolumeLayouts reports every layout that already holds v.Id on
 // data nodes other than dn. Volume ids are global, so the same id held by two
-// nodes under two layouts means the allocator reused an id.
+// nodes under two layouts means the allocator reused an id. EC shards of v.Id
+// conflict too: a read resolves to whichever holder the lookup prefers, and
+// the shards never see what the regular copy took.
 func (t *Topology) findDuplicateVolumeLayouts(v storage.VolumeInfo, dn *DataNode) []duplicateHit {
 	if v.ReplicaPlacement == nil {
 		return nil
@@ -1117,7 +1617,19 @@ func (t *Topology) findDuplicateVolumeLayouts(v storage.VolumeInfo, dn *DataNode
 			}
 		}
 	}
+	if collection, held := t.ecShardsHeld(v.Id); held {
+		hits = append(hits, duplicateHit{collection: collection})
+	}
 	return hits
+}
+
+// HasVolumeAtAddress tells whether the lookup names a node at dn's address for
+// the regular volume vid, be it dn or another one.
+func (t *Topology) HasVolumeAtAddress(collection string, vid needle.VolumeId, dn *DataNode) bool {
+	c, found := t.FindCollection(collection)
+	return found && slices.ContainsFunc(c.Lookup(vid), func(n *DataNode) bool {
+		return n.MatchLocation(dn.Ip, dn.Port)
+	})
 }
 
 func (t *Topology) UnRegisterVolumeLayout(v storage.VolumeInfo, dn *DataNode) {
@@ -1189,16 +1701,17 @@ func (t *Topology) DataNodeExists(dcName, rackName, nodeId string) bool {
 	return false
 }
 
-func (t *Topology) GetDataCenter(dcName string) (dc *DataCenter) {
+// GetDataCenter returns the data center named dcName, or nil when the
+// topology has none by that name.
+func (t *Topology) GetDataCenter(dcName string) *DataCenter {
 	t.RLock()
 	defer t.RUnlock()
 	for _, c := range t.children {
-		dc = c.(*DataCenter)
-		if string(dc.Id()) == dcName {
+		if dc := c.(*DataCenter); string(dc.Id()) == dcName {
 			return dc
 		}
 	}
-	return dc
+	return nil
 }
 
 // GrowthBlocker reports why a volume grow under option could never place the
@@ -1314,6 +1827,21 @@ func (t *Topology) ListDCAndRacks() (dcs map[NodeId][]NodeId) {
 	return dcs
 }
 
+func (t *Topology) DefaultPlacementStandsOut(dcName, rackName string) bool {
+	if dcName != DefaultDataCenter && rackName != DefaultRack {
+		return false
+	}
+	dcRacks := make(map[string][]string)
+	for dc, racks := range t.ListDCAndRacks() {
+		names := make([]string, 0, len(racks))
+		for _, r := range racks {
+			names = append(names, string(r))
+		}
+		dcRacks[string(dc)] = names
+	}
+	return DefaultPlacementStandsOut(dcName, rackName, dcRacks)
+}
+
 func (t *Topology) SyncDataNodeRegistration(volumes []*master_pb.VolumeInformationMessage, dn *DataNode) (newVolumes, deletedVolumes, changedVolumes []storage.VolumeInfo) {
 	// convert into in memory struct storage.VolumeInfo
 	volumeInfos := make([]storage.VolumeInfo, 0, len(volumes))
@@ -1361,12 +1889,7 @@ func (t *Topology) SyncDataNodeRegistration(volumes []*master_pb.VolumeInformati
 		// LookupVolume returns "volume id not found".
 		if !vl.HasDataNode(v.Id, dn) {
 			for {
-				t.quarantineLock.Lock()
-				registered := vl.RegisterVolume(&v, dn, func(n *DataNode) bool {
-					return t.isQuarantined(n, v.Id)
-				})
-				t.quarantineLock.Unlock()
-				if registered {
+				if t.registerVolume(vl, &v, dn) {
 					break
 				}
 				// Dropped with its collection; the next lookup creates a fresh
@@ -1475,12 +1998,7 @@ func (t *Topology) ApplyVolumeChanges(changed []*master_pb.VolumeInformationMess
 		// concerned: they were told it went when the node dropped out.
 		becameServable := !vl.HasDataNode(vi.Id, dn)
 		for becameServable {
-			t.quarantineLock.Lock()
-			registered := vl.RegisterVolume(&vi, dn, func(n *DataNode) bool {
-				return t.isQuarantined(n, vi.Id)
-			})
-			t.quarantineLock.Unlock()
-			if registered {
+			if t.registerVolume(vl, &vi, dn) {
 				break
 			}
 			// Dropped with its collection; the next lookup creates a fresh one.
@@ -1585,6 +2103,21 @@ func (t *Topology) SetTopologyId(topologyId string) {
 	if t.topologyId != topologyId {
 		glog.Fatalf("Split-brain detected! Current TopologyId is %s, but received %s. Stopping to prevent data corruption.", t.topologyId, topologyId)
 	}
+}
+
+// GetStartedAt returns when the cluster started, in unix seconds, or 0 if not
+// recorded yet.
+func (t *Topology) GetStartedAt() int64 {
+	return t.startedAt.Load()
+}
+
+// SetStartedAt records when the cluster started. Zero is ignored; otherwise
+// the latest value applied wins, so every master follows the raft log.
+func (t *Topology) SetStartedAt(startedAt int64) {
+	if startedAt <= 0 || t.startedAt.Swap(startedAt) == startedAt {
+		return
+	}
+	glog.V(0).Infof("cluster StartedAt: %s", time.Unix(startedAt, 0).UTC().Format(time.RFC3339))
 }
 
 func (t *Topology) SetGrowthFreezeConfig(freezeOnMismatch bool, recoveryWait time.Duration) {
@@ -1839,8 +2372,8 @@ func (t *Topology) SetTopologyInitPending(pending bool) {
 // ReleaseAllocationOnFirstReport opts the topology into lifting the post-mint
 // allocation hold once one full volume-server inventory has been applied, and
 // pins the admitted volume-server reporter: the early release is only sound
-// when a single embedded server (weed mini) can carry prior cluster state, so
-// every other reporter must be refused rather than silently trusted.
+// when a single embedded server can carry prior cluster state, so every other
+// reporter must be refused rather than silently trusted.
 func (t *Topology) ReleaseAllocationOnFirstReport(onlyReporter ...string) {
 	if len(onlyReporter) > 0 {
 		t.singleReporter.Store(onlyReporter[0])
@@ -1995,6 +2528,8 @@ func (t *Topology) SetMaxVolumeIdFile(file string) {
 		t.lastPersistedGrowthFrozen.Store(*cmd.GrowthFrozen)
 		t.SetGrowthFrozen(*cmd.GrowthFrozen, cmd.GrowthFrozenAt, 0)
 	}
+	t.lastPersistedStartedAt.Store(cmd.StartedAt)
+	t.SetStartedAt(cmd.StartedAt)
 }
 
 // PersistMaxVolumeId writes the bound to the mirror file. Called by the
@@ -2003,21 +2538,27 @@ func (t *Topology) SetMaxVolumeIdFile(file string) {
 func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	topoId := t.GetTopologyId()
 	frozen, frozenAt := t.GrowthFreezeState()
+	startedAt := t.GetStartedAt()
 	mirrored := func() bool {
-		return t.lastPersistedMaxVolumeId.Load() >= uint32(vid) && t.lastPersistedTopologyId.Load() == topoId && t.lastPersistedGrowthFrozen.Load() == frozen
+		return t.lastPersistedMaxVolumeId.Load() >= uint32(vid) && t.lastPersistedTopologyId.Load() == topoId && t.lastPersistedGrowthFrozen.Load() == frozen && t.lastPersistedStartedAt.Load() == startedAt
 	}
 	if mirrored() {
 		return nil
 	}
 	t.maxVolumeIdFileLock.Lock()
 	defer t.maxVolumeIdFileLock.Unlock()
+	startedAt = t.GetStartedAt()
 	if mirrored() {
 		return nil
+	}
+	if persisted := needle.VolumeId(t.lastPersistedMaxVolumeId.Load()); persisted > vid {
+		vid = persisted
 	}
 	if t.maxVolumeIdFile == "" {
 		t.lastPersistedMaxVolumeId.Store(uint32(vid))
 		t.lastPersistedTopologyId.Store(topoId)
 		t.lastPersistedGrowthFrozen.Store(frozen)
+		t.lastPersistedStartedAt.Store(startedAt)
 		return nil
 	}
 	cmd := NewMaxVolumeIdCommand(vid, topoId)
@@ -2025,6 +2566,7 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	if frozen {
 		cmd.GrowthFrozenAt = frozenAt
 	}
+	cmd.StartedAt = startedAt
 	b, err := json.Marshal(cmd)
 	if err != nil {
 		return err
@@ -2054,5 +2596,6 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	t.lastPersistedMaxVolumeId.Store(uint32(vid))
 	t.lastPersistedTopologyId.Store(topoId)
 	t.lastPersistedGrowthFrozen.Store(frozen)
+	t.lastPersistedStartedAt.Store(startedAt)
 	return nil
 }

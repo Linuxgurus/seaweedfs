@@ -22,6 +22,10 @@ type lazyFetchContextKey struct{}
 // parents: that fetch's own parent walk would only re-stat the same gaps.
 type lazyParentsContextKey struct{}
 
+// errLazyImportLost reports an import refused by an entry that is no answer
+// either. The store may still hold it, so its earlier miss is out of date.
+var errLazyImportLost = errors.New("lazy import lost to another entry")
+
 // maybeLazyFetchFromRemote is called by FindEntry when the store returns no
 // entry for p. If p is under a remote-storage mount, it stats the remote
 // object, builds a filer Entry from the result, and persists it via
@@ -41,7 +45,7 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 		return nil, nil
 	}
 
-	if f.RemoteStorage == nil {
+	if f.RemoteStorage == nil || f.DisableRemoteLazyFetch {
 		return nil, nil
 	}
 
@@ -69,7 +73,6 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 	if !found {
 		return nil, nil
 	}
-
 	relPath := strings.TrimPrefix(string(p), string(mountDir))
 	if relPath != "" && !strings.HasPrefix(relPath, "/") {
 		relPath = "/" + relPath
@@ -84,16 +87,23 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 	}
 
 	type lazyFetchResult struct {
-		entry *Entry
+		entry      *Entry
+		needsWrite bool
 	}
 
+	// A caller that may not write only stats, in a flight of its own, so a
+	// miss on the remote is still answered once for all concurrent lookups.
+	noWrites := ctx.Value(lookupWritesContextKey{}) != nil
 	key := string(p)
+	if noWrites {
+		key = "stat:" + key
+	}
 	val, err, _ := f.lazyFetchGroup.Do(key, func() (interface{}, error) {
 		buildCtx := context.WithoutCancel(ctx)
 		client, clientErr := f.buildRemoteStorageClient(buildCtx, remoteConf)
 		if clientErr != nil {
 			glog.V(1).InfofCtx(ctx, "maybeLazyFetchFromRemote: reject %s: %v", p, clientErr)
-			return lazyFetchResult{nil}, nil
+			return lazyFetchResult{}, nil
 		}
 		remoteEntry, statErr := client.StatFile(objectLoc)
 		if statErr != nil {
@@ -102,11 +112,14 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 			} else {
 				glog.Warningf("maybeLazyFetchFromRemote: stat %s failed: %v", p, statErr)
 			}
-			return lazyFetchResult{nil}, nil
+			return lazyFetchResult{}, nil
 		}
 		if remoteEntry == nil {
 			glog.V(3).InfofCtx(ctx, "maybeLazyFetchFromRemote: %s StatFile returned nil entry", p)
-			return lazyFetchResult{nil}, nil
+			return lazyFetchResult{}, nil
+		}
+		if noWrites {
+			return lazyFetchResult{needsWrite: true}, nil
 		}
 
 		mtime := time.Unix(remoteEntry.RemoteMtime, 0)
@@ -129,16 +142,30 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 		// the fetched object cannot resurrect a path whose delete is pending.
 		if f.isRemoteDeletionPending(persistCtx, p, mountDir) {
 			glog.V(2).InfofCtx(ctx, "maybeLazyFetchFromRemote: %s deleted during remote stat", p)
-			return lazyFetchResult{nil}, nil
+			return lazyFetchResult{}, nil
 		}
 		if ctx.Value(lazyParentsContextKey{}) == nil {
 			f.fetchMissingRemoteParents(persistBaseCtx, mountDir, p)
 		}
-		saveErr := f.CreateEntry(persistCtx, entry, nil, false, false, nil, false, f.MaxFilenameLength)
+		// Exclusive: an entry another filer stored during the remote stat is
+		// newer than this import, which would replace it and drop its chunks.
+		saveErr := f.CreateEntry(persistCtx, entry, nil, true, false, nil, false, f.MaxFilenameLength)
+		if errors.Is(saveErr, filer_pb.ErrEntryAlreadyExists) || errors.Is(saveErr, filer_pb.ErrLockNotHeld) {
+			// From the store: a lookup that expires it could delete a newer entry.
+			stored, findErr := f.Store.FindEntry(persistCtx, p)
+			if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
+				f.lazyFetchGroup.Forget(key)
+				return nil, findErr
+			}
+			if findErr != nil || stored == nil || listingExpired(stored) {
+				return nil, errLazyImportLost // deleted again since, or expired
+			}
+			return lazyFetchResult{entry: stored}, nil
+		}
 		if saveErr != nil {
 			glog.Warningf("maybeLazyFetchFromRemote: failed to persist filer entry for %s: %v", p, saveErr)
 			f.lazyFetchGroup.Forget(key)
-			return lazyFetchResult{entry}, nil
+			return lazyFetchResult{entry: entry}, nil
 		}
 
 		// A delete records its tombstone before removing the entry, so a
@@ -148,10 +175,10 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 			glog.V(2).InfofCtx(ctx, "maybeLazyFetchFromRemote: %s deleted while persisting", p)
 			f.lazyFetchGroup.Forget(key)
 			f.retractLazyRemoteEntry(persistCtx, entry)
-			return lazyFetchResult{nil}, nil
+			return lazyFetchResult{}, nil
 		}
 
-		return lazyFetchResult{entry}, nil
+		return lazyFetchResult{entry: entry}, nil
 	})
 	if err != nil {
 		return nil, err
@@ -161,7 +188,21 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 	if !ok {
 		return nil, fmt.Errorf("maybeLazyFetchFromRemote: unexpected singleflight result type %T for %s", val, p)
 	}
+	if result.needsWrite {
+		return nil, ErrLookupNeedsWrite
+	}
 	return result.entry, nil
+}
+
+// FetchMissingRemoteParents fetches p's missing parents from the remote mount
+// holding p, if any.
+func (f *Filer) FetchMissingRemoteParents(ctx context.Context, p util.FullPath) {
+	if f.RemoteStorage == nil || f.DisableRemoteLazyFetch {
+		return
+	}
+	if mountDir, remoteLoc := f.RemoteStorage.FindMountDirectory(p); remoteLoc != nil {
+		f.fetchMissingRemoteParents(ctx, mountDir, p)
+	}
 }
 
 // fetchMissingRemoteParents looks up p's missing parents under mountDir, top
@@ -392,7 +433,13 @@ func (f *Filer) CopyRemoteOnlyEntry(ctx context.Context, entry *Entry, oldPath, 
 	}
 	remoteEntry, err := copier.CopyFile(src, dst)
 	if err != nil {
-		return nil, fmt.Errorf("copy remote %s to %s: %w", remote_storage.FormatLocation(src), remote_storage.FormatLocation(dst), err)
+		copyErr := fmt.Errorf("copy remote %s to %s: %w", remote_storage.FormatLocation(src), remote_storage.FormatLocation(dst), err)
+		if f.RemoteSourcePath(entry, oldPath) != oldPath {
+			// the pending source is filer-owned, and backend errors name it too
+			glog.WarningfCtx(ctx, "rename %s to %s: %v", oldPath, newPath, copyErr)
+			return nil, fmt.Errorf("copy remote object of %s to %s failed", oldPath, newPath)
+		}
+		return nil, copyErr
 	}
 	glog.V(3).InfofCtx(ctx, "CopyRemoteOnlyEntry: copied %s to %s", remote_storage.FormatLocation(src), remote_storage.FormatLocation(dst))
 	return remoteEntry, nil

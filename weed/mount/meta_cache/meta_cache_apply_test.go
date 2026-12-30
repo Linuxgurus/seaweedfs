@@ -2,6 +2,7 @@ package meta_cache
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -501,6 +502,91 @@ func TestRenameFragmentsKeepSignatures(t *testing.T) {
 	}
 }
 
+// A rename across directories while one of them is being listed is applied
+// in two halves, and the delete half alone reads as an unlink. The name it
+// vacates keeps where the file went, in its tombstone and in the invalidation
+// the listing's completion sends again: taken for an unlink, it marks a handle
+// that has the name deleted, and that handle's writes are dropped. It keeps
+// which file went as well, from the moved entry when the event names only the
+// one that left, as a rename's own answer does: a handle on a file put at the
+// name since is another's and stays.
+func TestSplitRenameDeleteHalfKeepsItsDestination(t *testing.T) {
+	for _, c := range []struct {
+		building util.FullPath
+		nameOnly bool
+	}{{"/dst", false}, {"/src", false}, {"/dst", true}, {"/src", true}} {
+		building, nameOnly := c.building, c.nameOnly
+		t.Run(fmt.Sprintf("%s/nameOnly=%v", building, nameOnly), func(t *testing.T) {
+			mapper, err := NewUidGidMapper("", "")
+			if err != nil {
+				t.Fatalf("uid/gid mapper: %v", err)
+			}
+			var mu sync.Mutex
+			var atSource []EntryInvalidation
+			mc := NewMetaCache(filepath.Join(t.TempDir(), "meta"), mapper, util.FullPath("/"), false,
+				func(util.FullPath) {},
+				func(util.FullPath) bool { return true },
+				func(inv EntryInvalidation) {
+					if inv.Path == "/src/a" && inv.Entry == nil {
+						mu.Lock()
+						atSource = append(atSource, inv)
+						mu.Unlock()
+					}
+				},
+				func(util.FullPath) {})
+			defer mc.Shutdown()
+			ctx := context.Background()
+			file := func(name string) *filer_pb.Entry {
+				return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Inode: 77, Crtime: 1, FileMode: 0100644}}
+			}
+			if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{
+				Directory:         "/src",
+				TsNs:              100,
+				EventNotification: &filer_pb.EventNotification{NewEntry: file("a")},
+			}, SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			if err := mc.BeginDirectoryBuild(ctx, building); err != nil {
+				t.Fatalf("begin build: %v", err)
+			}
+			left := file("a")
+			if nameOnly {
+				left = &filer_pb.Entry{Name: "a"}
+			}
+			if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{
+				Directory: "/src",
+				TsNs:      200,
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      left,
+					NewEntry:      file("b"),
+					NewParentPath: "/dst",
+				},
+			}, SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Fatalf("rename: %v", err)
+			}
+			if err := mc.CompleteDirectoryBuild(ctx, building, 150, nil); err != nil {
+				t.Fatalf("complete build: %v", err)
+			}
+			mc.WaitForEntryInvalidations()
+
+			removal, removed := mc.RemovedSince(ctx, "/src/a", 200)
+			if !removed || removal.Deleted || removal.RenamedTo != "/dst/b" || removal.FileInode() != 77 {
+				t.Fatalf("removal at /src/a = %+v (%v), want the rename to /dst/b of inode 77", removal, removed)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(atSource) == 0 {
+				t.Fatal("no invalidation vacating /src/a")
+			}
+			for _, inv := range atSource {
+				if inv.Deleted || inv.RenamedTo != "/dst/b" || inv.FileInode() != 77 {
+					t.Errorf("invalidation at /src/a = %+v, want the rename to /dst/b of inode 77", inv)
+				}
+			}
+		})
+	}
+}
+
 func newTestMetaCache(t *testing.T, cached map[util.FullPath]bool) (*MetaCache, map[util.FullPath]bool, *recordedPaths, *recordedPaths) {
 	t.Helper()
 
@@ -739,7 +825,7 @@ func TestBuildCompletionPrunesSupersededTombstones(t *testing.T) {
 
 	// A deeper descendant's tombstone belongs to its own directory's floor.
 	mc.Lock()
-	mc.setEntryTombstoneLocked(context.Background(), util.FullPath("/dir/sub/x"), 1000)
+	mc.setEntryTombstoneLocked(context.Background(), util.FullPath("/dir/sub/x"), 1000, EntryInvalidation{})
 	mc.Unlock()
 
 	if err := mc.BeginDirectoryBuild(context.Background(), util.FullPath("/dir")); err != nil {
@@ -955,5 +1041,72 @@ func TestUnversionedWriteDoesNotInheritDirectoryFloor(t *testing.T) {
 	if err != nil || entry.FileSize != 42 {
 		t.Fatalf("entry = %+v, %v; want size 42 (the floor must not fence a correction of unversioned content)", entry, err)
 	}
+	mc.WaitForEntryInvalidations()
+}
+
+// A listing snapshot can trail the listed entries: a peer's held watermark
+// caps it below writes already in the store. A delayed older event must not
+// roll a listed entry back to the state it replaced.
+func TestBuildKeepsListedEntryNewerThanSnapshot(t *testing.T) {
+	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{
+		"/":    true,
+		"/dir": true,
+	})
+	defer mc.Shutdown()
+
+	if err := mc.BeginDirectoryBuild(context.Background(), util.FullPath("/dir")); err != nil {
+		t.Fatalf("begin build: %v", err)
+	}
+	if err := mc.doBatchInsertEntries(context.Background(), []*filer.Entry{{
+		FullPath: "/dir/file",
+		Attr: filer.Attr{
+			Crtime:   time.Unix(1, 0),
+			Mtime:    time.Unix(1, 0),
+			Mode:     0100644,
+			FileSize: 300,
+		},
+		CommitTsNs: 3000,
+	}}); err != nil {
+		t.Fatalf("batch insert: %v", err)
+	}
+	if err := mc.CompleteDirectoryBuild(context.Background(), util.FullPath("/dir"), 2000, nil); err != nil {
+		t.Fatalf("complete build: %v", err)
+	}
+	// open handles compare invalidations against this version
+	if _, versionTsNs, err := mc.FindEntry(context.Background(), util.FullPath("/dir/file")); err != nil || versionTsNs != 3000 {
+		t.Fatalf("listed entry version = %d, %v; want its commit 3000", versionTsNs, err)
+	}
+
+	apply := func(tsNs int64, oldEntry, newEntry *filer_pb.Entry) {
+		t.Helper()
+		resp := &filer_pb.SubscribeMetadataResponse{
+			Directory: "/dir",
+			TsNs:      tsNs,
+			EventNotification: &filer_pb.EventNotification{
+				OldEntry:      oldEntry,
+				NewEntry:      newEntry,
+				NewParentPath: "/dir",
+			},
+		}
+		if err := mc.ApplyMetadataResponse(context.Background(), resp, SubscriberMetadataResponseApplyOptions); err != nil {
+			t.Fatalf("apply event at %d: %v", tsNs, err)
+		}
+	}
+	wantSize := func(want uint64, why string) {
+		t.Helper()
+		entry, _, err := mc.FindEntry(context.Background(), util.FullPath("/dir/file"))
+		if err != nil || entry.FileSize != want {
+			t.Fatalf("entry = %+v, %v; want size %d (%s)", entry, err, want, why)
+		}
+	}
+
+	apply(2500, nil, &filer_pb.Entry{Name: "file", CommitTsNs: 2500, Attributes: &filer_pb.FuseAttributes{FileMode: 0100644}})
+	wantSize(300, "the create below the listed commit is already reflected")
+	apply(2500, &filer_pb.Entry{Name: "file"}, nil)
+	wantSize(300, "a removal below the listed commit is already reflected")
+	apply(3000, &filer_pb.Entry{Name: "file"}, &filer_pb.Entry{Name: "file", CommitTsNs: 3000, Attributes: &filer_pb.FuseAttributes{FileSize: 300, FileMode: 0100644}})
+	wantSize(300, "the update that made the listed commit is already reflected")
+	apply(3500, &filer_pb.Entry{Name: "file"}, &filer_pb.Entry{Name: "file", CommitTsNs: 3500, Attributes: &filer_pb.FuseAttributes{FileSize: 500, FileMode: 0100644}})
+	wantSize(500, "a change past the listed commit applies")
 	mc.WaitForEntryInvalidations()
 }

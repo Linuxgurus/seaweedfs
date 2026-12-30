@@ -6,6 +6,7 @@ const (
 	ExtAmzAclKey                = "Seaweed-X-Amz-Acl"
 	ExtOwnershipKey             = "Seaweed-X-Amz-Ownership"
 	ExtOwnershipDeletedKey      = "Seaweed-X-Amz-Ownership-Deleted"
+	ExtDefaultStorageClassKey   = "Seaweed-X-Amz-Default-Storage-Class"
 	ExtPublicAccessBlockKey     = "Seaweed-X-Amz-Public-Access-Block"
 	ExtVersioningKey            = "Seaweed-X-Amz-Versioning"
 	ExtVersionIdKey             = "Seaweed-X-Amz-Version-Id"
@@ -23,6 +24,7 @@ const (
 	ExtLatestVersionIsDeleteMarker  = "Seaweed-X-Amz-Latest-Version-Is-Delete-Marker"
 	ExtLatestVersionStorageClassKey = "Seaweed-X-Amz-Latest-Version-Storage-Class"
 	ExtMultipartObjectKey           = "key"
+	ExtMultipartCommitTarget        = "Seaweed-Multipart-Commit-Target"
 	// Wall-clock nanoseconds (int64 as decimal string) captured at the
 	// moment a versioned entry was demoted from current to noncurrent
 	// by a later PUT or delete marker. Read by the s3 lifecycle engine
@@ -42,6 +44,9 @@ const (
 	// default: a baked-in TTL can't honor a later policy change (rule
 	// removed or lengthened) the way worker-driven expiration does.
 	ExtLifecycleTtlFastPathKey = "Seaweed-X-Amz-Lifecycle-Ttl-Fast-Path"
+
+	// The bucket's notification configuration, the XML exactly as it was PUT.
+	ExtNotificationConfigurationKey = "Seaweed-X-Amz-Notification-Configuration"
 
 	// S3 checksum storage keys (use x-seaweedfs- prefix to avoid leaking in generic header loop)
 	ExtChecksumAlgorithm = "x-seaweedfs-checksum-algorithm"

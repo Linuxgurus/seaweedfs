@@ -86,7 +86,9 @@ func TestUploadPreparesBeforeAssignment(t *testing.T) {
 				first := len(stored) == 1
 				mu.Unlock()
 				if first {
-					w.WriteHeader(http.StatusServiceUnavailable)
+					// A transient fault retried on the same fid. Not a 503: that
+					// is an overload, which goes back for a fresh assignment.
+					w.WriteHeader(http.StatusInternalServerError)
 					_, _ = io.WriteString(w, `{"error":"busy"}`)
 					return
 				}
@@ -350,6 +352,7 @@ func TestUploadChunksReassignReusesPreparedPayload(t *testing.T) {
 			if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) || postedFids[0] != fids[0] || postedFids[1] != fids[1] {
 				t.Fatalf("posted fids %v; want the same prepared bytes on both assignments", postedFids)
 			}
+			pendingChunkCleanups.Wait(time.Minute)
 			if len(deletedFids) != 1 || deletedFids[0] != fids[0] {
 				t.Fatalf("deleted fids %v, want only the failed %s", deletedFids, fids[0])
 			}

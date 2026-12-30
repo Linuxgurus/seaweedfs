@@ -1,6 +1,11 @@
 package filer
 
-import "context"
+import (
+	"context"
+	"fmt"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
 
 type suppressMetadataEventsKey struct{}
 
@@ -36,4 +41,69 @@ func recordCreatedParent(ctx context.Context, dirEntry *Entry) bool {
 	}
 	*created = append(*created, dirEntry)
 	return true
+}
+
+type replacedChunksKeptKey struct{}
+
+// WithReplacedChunksKept has CreateEntry leave the replaced entry's chunks for
+// the caller to delete after its transaction commits.
+func WithReplacedChunksKept(ctx context.Context) context.Context {
+	return context.WithValue(ctx, replacedChunksKeptKey{}, true)
+}
+
+func replacedChunksKept(ctx context.Context) bool {
+	kept, _ := ctx.Value(replacedChunksKeptKey{}).(bool)
+	return kept
+}
+
+type expiredParentsRefusedKey struct{}
+
+// WithExpiredParentsRefused has CreateEntry return ExpiredEntryError for an
+// expired parent instead of making a directory over it inside a transaction.
+func WithExpiredParentsRefused(ctx context.Context) context.Context {
+	return context.WithValue(ctx, expiredParentsRefusedKey{}, true)
+}
+
+// ExpiredEntryError is an expired entry still stored inside a transaction; a
+// lookup outside one removes it.
+type ExpiredEntryError struct {
+	Path util.FullPath
+}
+
+func (e *ExpiredEntryError) Error() string {
+	return fmt.Sprintf("%s expired, and stays stored inside the transaction", e.Path)
+}
+
+type peerLogFilesKey struct{}
+
+// WithPeerLogFiles makes persisted-log reads under ctx also list the log
+// files of followed peers that keep their own store. The aggregated stream
+// needs them: those files never reach this filer's store.
+func WithPeerLogFiles(ctx context.Context) context.Context {
+	return context.WithValue(ctx, peerLogFilesKey{}, true)
+}
+
+func readsPeerLogFiles(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	peers, _ := ctx.Value(peerLogFilesKey{}).(bool)
+	return peers
+}
+
+type ownLogFilesKey struct{}
+
+// WithOwnLogFiles makes persisted-log reads under ctx skip the log files other
+// filers wrote to a shared store. The local stream needs it: a peer follows
+// every filer's local stream, and each already carries its own filer's files.
+func WithOwnLogFiles(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownLogFilesKey{}, true)
+}
+
+func readsOwnLogFiles(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	own, _ := ctx.Value(ownLogFilesKey{}).(bool)
+	return own
 }

@@ -2,12 +2,13 @@ package util
 
 import (
 	"bytes"
+	"crypto/md5"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"hash"
 	"io"
-	"math"
-	"strconv"
+	"math/big"
 	"strings"
 	"unicode"
 )
@@ -112,8 +113,15 @@ func HashStringToLong(dir string) (v int64) {
 	return
 }
 
+// HashToInt32 follows GODEBUG only, not the digest mode: processes that never
+// adopt a filer's digest derive the same names, such as a mount's socket path.
 func HashToInt32(data []byte) (v int32) {
-	h := NewMd5()
+	var h hash.Hash
+	if fips140Enforced() {
+		h = NewTruncatedSha256(md5.Size)
+	} else {
+		h = md5.New()
+	}
 	h.Write(data)
 
 	b := h.Sum(nil)
@@ -134,9 +142,7 @@ func Base64Encode(data []byte) string {
 }
 
 func Md5(data []byte) []byte {
-	hash := NewMd5()
-	hash.Write(data)
-	return hash.Sum(nil)
+	return Md5For("", data)
 }
 
 func Md5String(data []byte) string {
@@ -226,18 +232,19 @@ func ParseBytes(s string) (uint64, error) {
 		num = strings.Replace(num, ",", "", -1)
 	}
 
-	f, err := strconv.ParseFloat(num, 64)
-	if err != nil {
-		return 0, err
+	f, ok := new(big.Rat).SetString(num)
+	if !ok {
+		return 0, fmt.Errorf("invalid byte size: %q", s)
 	}
 
 	extra := strings.ToLower(strings.TrimSpace(s[lastDigit:]))
 	if m, ok := bytesSizeTable[extra]; ok {
-		f *= float64(m)
-		if f >= math.MaxUint64 {
+		f.Mul(f, new(big.Rat).SetInt(new(big.Int).SetUint64(m)))
+		v := new(big.Int).Quo(f.Num(), f.Denom())
+		if !v.IsUint64() {
 			return 0, fmt.Errorf("too large: %v", s)
 		}
-		return uint64(f), nil
+		return v.Uint64(), nil
 	}
 
 	return 0, fmt.Errorf("unhandled size name: %v", extra)

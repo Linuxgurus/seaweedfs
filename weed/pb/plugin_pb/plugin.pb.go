@@ -2554,8 +2554,11 @@ type AdminRuntimeDefaults struct {
 	// detection_timeout (which bounds the detection scan) and
 	// job_type_max_runtime (a lane-wide budget across all attempts).
 	ExecutionTimeoutSeconds int32 `protobuf:"varint,10,opt,name=execution_timeout_seconds,json=executionTimeoutSeconds,proto3" json:"execution_timeout_seconds,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// When set, replaces detection_interval_minutes, for a job that must
+	// notice work within the minute.
+	DetectionIntervalSeconds int32 `protobuf:"varint,11,opt,name=detection_interval_seconds,json=detectionIntervalSeconds,proto3" json:"detection_interval_seconds,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *AdminRuntimeDefaults) Reset() {
@@ -2658,6 +2661,13 @@ func (x *AdminRuntimeDefaults) GetExecutionTimeoutSeconds() int32 {
 	return 0
 }
 
+func (x *AdminRuntimeDefaults) GetDetectionIntervalSeconds() int32 {
+	if x != nil {
+		return x.DetectionIntervalSeconds
+	}
+	return 0
+}
+
 type AdminRuntimeConfig struct {
 	state                         protoimpl.MessageState `protogen:"open.v1"`
 	Enabled                       bool                   `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`
@@ -2670,6 +2680,7 @@ type AdminRuntimeConfig struct {
 	RetryBackoffSeconds           int32                  `protobuf:"varint,8,opt,name=retry_backoff_seconds,json=retryBackoffSeconds,proto3" json:"retry_backoff_seconds,omitempty"`
 	JobTypeMaxRuntimeSeconds      int32                  `protobuf:"varint,9,opt,name=job_type_max_runtime_seconds,json=jobTypeMaxRuntimeSeconds,proto3" json:"job_type_max_runtime_seconds,omitempty"`
 	ExecutionTimeoutSeconds       int32                  `protobuf:"varint,10,opt,name=execution_timeout_seconds,json=executionTimeoutSeconds,proto3" json:"execution_timeout_seconds,omitempty"`
+	DetectionIntervalSeconds      int32                  `protobuf:"varint,11,opt,name=detection_interval_seconds,json=detectionIntervalSeconds,proto3" json:"detection_interval_seconds,omitempty"`
 	unknownFields                 protoimpl.UnknownFields
 	sizeCache                     protoimpl.SizeCache
 }
@@ -2770,6 +2781,13 @@ func (x *AdminRuntimeConfig) GetJobTypeMaxRuntimeSeconds() int32 {
 func (x *AdminRuntimeConfig) GetExecutionTimeoutSeconds() int32 {
 	if x != nil {
 		return x.ExecutionTimeoutSeconds
+	}
+	return 0
+}
+
+func (x *AdminRuntimeConfig) GetDetectionIntervalSeconds() int32 {
+	if x != nil {
+		return x.DetectionIntervalSeconds
 	}
 	return 0
 }
@@ -3643,8 +3661,10 @@ type ClusterContext struct {
 	VolumeGrpcAddresses []string          `protobuf:"bytes,3,rep,name=volume_grpc_addresses,json=volumeGrpcAddresses,proto3" json:"volume_grpc_addresses,omitempty"`
 	Metadata            map[string]string `protobuf:"bytes,4,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	S3GrpcAddresses     []string          `protobuf:"bytes,5,rep,name=s3_grpc_addresses,json=s3GrpcAddresses,proto3" json:"s3_grpc_addresses,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Lance Namespace base URLs, one per S3 gateway that serves one.
+	LanceNamespaceUrls []string `protobuf:"bytes,6,rep,name=lance_namespace_urls,json=lanceNamespaceUrls,proto3" json:"lance_namespace_urls,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ClusterContext) Reset() {
@@ -3708,6 +3728,13 @@ func (x *ClusterContext) GetMetadata() map[string]string {
 func (x *ClusterContext) GetS3GrpcAddresses() []string {
 	if x != nil {
 		return x.S3GrpcAddresses
+	}
+	return nil
+}
+
+func (x *ClusterContext) GetLanceNamespaceUrls() []string {
+	if x != nil {
+		return x.LanceNamespaceUrls
 	}
 	return nil
 }
@@ -4154,10 +4181,11 @@ type RequestObjectPreview struct {
 	ObjectId []string               `protobuf:"bytes,1,rep,name=object_id,json=objectId,proto3" json:"object_id,omitempty"`
 	// The format admin believes this object is, so a worker that does not own it
 	// can decline instead of guessing.
-	Format        string `protobuf:"bytes,2,opt,name=format,proto3" json:"format,omitempty"`
-	RowLimit      int32  `protobuf:"varint,3,opt,name=row_limit,json=rowLimit,proto3" json:"row_limit,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Format         string          `protobuf:"bytes,2,opt,name=format,proto3" json:"format,omitempty"`
+	RowLimit       int32           `protobuf:"varint,3,opt,name=row_limit,json=rowLimit,proto3" json:"row_limit,omitempty"`
+	ClusterContext *ClusterContext `protobuf:"bytes,4,opt,name=cluster_context,json=clusterContext,proto3" json:"cluster_context,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RequestObjectPreview) Reset() {
@@ -4209,6 +4237,13 @@ func (x *RequestObjectPreview) GetRowLimit() int32 {
 		return x.RowLimit
 	}
 	return 0
+}
+
+func (x *RequestObjectPreview) GetClusterContext() *ClusterContext {
+	if x != nil {
+		return x.ClusterContext
+	}
+	return nil
 }
 
 // ObjectPreviewResponse carries the sample back, already rendered as text. The
@@ -4540,7 +4575,7 @@ const file_plugin_proto_rawDesc = "" +
 	"\x06fields\x18\x01 \x03(\v2\x1c.plugin.ValueMap.FieldsEntryR\x06fields\x1aN\n" +
 	"\vFieldsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12)\n" +
-	"\x05value\x18\x02 \x01(\v2\x13.plugin.ConfigValueR\x05value:\x028\x01\"\xbb\x04\n" +
+	"\x05value\x18\x02 \x01(\v2\x13.plugin.ConfigValueR\x05value:\x028\x01\"\xf9\x04\n" +
 	"\x14AdminRuntimeDefaults\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12<\n" +
 	"\x1adetection_interval_minutes\x18\x02 \x01(\x05R\x18detectionIntervalMinutes\x12:\n" +
@@ -4553,7 +4588,8 @@ const file_plugin_proto_rawDesc = "" +
 	"\x15retry_backoff_seconds\x18\b \x01(\x05R\x13retryBackoffSeconds\x12>\n" +
 	"\x1cjob_type_max_runtime_seconds\x18\t \x01(\x05R\x18jobTypeMaxRuntimeSeconds\x12:\n" +
 	"\x19execution_timeout_seconds\x18\n" +
-	" \x01(\x05R\x17executionTimeoutSeconds\"\xb9\x04\n" +
+	" \x01(\x05R\x17executionTimeoutSeconds\x12<\n" +
+	"\x1adetection_interval_seconds\x18\v \x01(\x05R\x18detectionIntervalSeconds\"\xf7\x04\n" +
 	"\x12AdminRuntimeConfig\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12<\n" +
 	"\x1adetection_interval_minutes\x18\x02 \x01(\x05R\x18detectionIntervalMinutes\x12:\n" +
@@ -4566,7 +4602,8 @@ const file_plugin_proto_rawDesc = "" +
 	"\x15retry_backoff_seconds\x18\b \x01(\x05R\x13retryBackoffSeconds\x12>\n" +
 	"\x1cjob_type_max_runtime_seconds\x18\t \x01(\x05R\x18jobTypeMaxRuntimeSeconds\x12:\n" +
 	"\x19execution_timeout_seconds\x18\n" +
-	" \x01(\x05R\x17executionTimeoutSeconds\"\xef\x05\n" +
+	" \x01(\x05R\x17executionTimeoutSeconds\x12<\n" +
+	"\x1adetection_interval_seconds\x18\v \x01(\x05R\x18detectionIntervalSeconds\"\xef\x05\n" +
 	"\x13RunDetectionRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x19\n" +
@@ -4697,13 +4734,14 @@ const file_plugin_proto_rawDesc = "" +
 	"\asummary\x18\x02 \x01(\tR\asummary\x1aT\n" +
 	"\x11OutputValuesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12)\n" +
-	"\x05value\x18\x02 \x01(\v2\x13.plugin.ConfigValueR\x05value:\x028\x01\"\xcc\x02\n" +
+	"\x05value\x18\x02 \x01(\v2\x13.plugin.ConfigValueR\x05value:\x028\x01\"\xfe\x02\n" +
 	"\x0eClusterContext\x122\n" +
 	"\x15master_grpc_addresses\x18\x01 \x03(\tR\x13masterGrpcAddresses\x12'\n" +
 	"\x0ffiler_addresses\x18\x02 \x03(\tR\x0efilerAddresses\x122\n" +
 	"\x15volume_grpc_addresses\x18\x03 \x03(\tR\x13volumeGrpcAddresses\x12@\n" +
 	"\bmetadata\x18\x04 \x03(\v2$.plugin.ClusterContext.MetadataEntryR\bmetadata\x12*\n" +
-	"\x11s3_grpc_addresses\x18\x05 \x03(\tR\x0fs3GrpcAddresses\x1a;\n" +
+	"\x11s3_grpc_addresses\x18\x05 \x03(\tR\x0fs3GrpcAddresses\x120\n" +
+	"\x14lance_namespace_urls\x18\x06 \x03(\tR\x12lanceNamespaceUrls\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb9\x02\n" +
@@ -4757,11 +4795,12 @@ const file_plugin_proto_rawDesc = "" +
 	"observedAt\x1aR\n" +
 	"\x0fAttributesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12)\n" +
-	"\x05value\x18\x02 \x01(\v2\x13.plugin.ConfigValueR\x05value:\x028\x01\"h\n" +
+	"\x05value\x18\x02 \x01(\v2\x13.plugin.ConfigValueR\x05value:\x028\x01\"\xa9\x01\n" +
 	"\x14RequestObjectPreview\x12\x1b\n" +
 	"\tobject_id\x18\x01 \x03(\tR\bobjectId\x12\x16\n" +
 	"\x06format\x18\x02 \x01(\tR\x06format\x12\x1b\n" +
-	"\trow_limit\x18\x03 \x01(\x05R\browLimit\"\xd6\x01\n" +
+	"\trow_limit\x18\x03 \x01(\x05R\browLimit\x12?\n" +
+	"\x0fcluster_context\x18\x04 \x01(\v2\x16.plugin.ClusterContextR\x0eclusterContext\"\xd6\x01\n" +
 	"\x15ObjectPreviewResponse\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x06 \x01(\tR\trequestId\x12\x18\n" +
@@ -5013,29 +5052,30 @@ var file_plugin_proto_depIdxs = []int32{
 	47,  // 90: plugin.WorkerObservations.observations:type_name -> plugin.ObjectObservation
 	71,  // 91: plugin.ObjectObservation.attributes:type_name -> plugin.ObjectObservation.AttributesEntry
 	72,  // 92: plugin.ObjectObservation.observed_at:type_name -> google.protobuf.Timestamp
-	50,  // 93: plugin.ObjectPreviewResponse.rows:type_name -> plugin.PreviewRow
-	23,  // 94: plugin.JobTypeDescriptor.WorkerDefaultValuesEntry.value:type_name -> plugin.ConfigValue
-	23,  // 95: plugin.ConfigForm.DefaultValuesEntry.value:type_name -> plugin.ConfigValue
-	23,  // 96: plugin.ValueMap.FieldsEntry.value:type_name -> plugin.ConfigValue
-	23,  // 97: plugin.RunDetectionRequest.AdminConfigValuesEntry.value:type_name -> plugin.ConfigValue
-	23,  // 98: plugin.RunDetectionRequest.WorkerConfigValuesEntry.value:type_name -> plugin.ConfigValue
-	23,  // 99: plugin.JobProposal.ParametersEntry.value:type_name -> plugin.ConfigValue
-	23,  // 100: plugin.ExecuteJobRequest.AdminConfigValuesEntry.value:type_name -> plugin.ConfigValue
-	23,  // 101: plugin.ExecuteJobRequest.WorkerConfigValuesEntry.value:type_name -> plugin.ConfigValue
-	23,  // 102: plugin.JobSpec.ParametersEntry.value:type_name -> plugin.ConfigValue
-	23,  // 103: plugin.JobProgressUpdate.MetricsEntry.value:type_name -> plugin.ConfigValue
-	23,  // 104: plugin.JobResult.OutputValuesEntry.value:type_name -> plugin.ConfigValue
-	23,  // 105: plugin.ActivityEvent.DetailsEntry.value:type_name -> plugin.ConfigValue
-	23,  // 106: plugin.PersistedJobTypeConfig.AdminConfigValuesEntry.value:type_name -> plugin.ConfigValue
-	23,  // 107: plugin.PersistedJobTypeConfig.WorkerConfigValuesEntry.value:type_name -> plugin.ConfigValue
-	23,  // 108: plugin.ObjectObservation.AttributesEntry.value:type_name -> plugin.ConfigValue
-	7,   // 109: plugin.PluginControlService.WorkerStream:input_type -> plugin.WorkerToAdminMessage
-	8,   // 110: plugin.PluginControlService.WorkerStream:output_type -> plugin.AdminToWorkerMessage
-	110, // [110:111] is the sub-list for method output_type
-	109, // [109:110] is the sub-list for method input_type
-	109, // [109:109] is the sub-list for extension type_name
-	109, // [109:109] is the sub-list for extension extendee
-	0,   // [0:109] is the sub-list for field type_name
+	41,  // 93: plugin.RequestObjectPreview.cluster_context:type_name -> plugin.ClusterContext
+	50,  // 94: plugin.ObjectPreviewResponse.rows:type_name -> plugin.PreviewRow
+	23,  // 95: plugin.JobTypeDescriptor.WorkerDefaultValuesEntry.value:type_name -> plugin.ConfigValue
+	23,  // 96: plugin.ConfigForm.DefaultValuesEntry.value:type_name -> plugin.ConfigValue
+	23,  // 97: plugin.ValueMap.FieldsEntry.value:type_name -> plugin.ConfigValue
+	23,  // 98: plugin.RunDetectionRequest.AdminConfigValuesEntry.value:type_name -> plugin.ConfigValue
+	23,  // 99: plugin.RunDetectionRequest.WorkerConfigValuesEntry.value:type_name -> plugin.ConfigValue
+	23,  // 100: plugin.JobProposal.ParametersEntry.value:type_name -> plugin.ConfigValue
+	23,  // 101: plugin.ExecuteJobRequest.AdminConfigValuesEntry.value:type_name -> plugin.ConfigValue
+	23,  // 102: plugin.ExecuteJobRequest.WorkerConfigValuesEntry.value:type_name -> plugin.ConfigValue
+	23,  // 103: plugin.JobSpec.ParametersEntry.value:type_name -> plugin.ConfigValue
+	23,  // 104: plugin.JobProgressUpdate.MetricsEntry.value:type_name -> plugin.ConfigValue
+	23,  // 105: plugin.JobResult.OutputValuesEntry.value:type_name -> plugin.ConfigValue
+	23,  // 106: plugin.ActivityEvent.DetailsEntry.value:type_name -> plugin.ConfigValue
+	23,  // 107: plugin.PersistedJobTypeConfig.AdminConfigValuesEntry.value:type_name -> plugin.ConfigValue
+	23,  // 108: plugin.PersistedJobTypeConfig.WorkerConfigValuesEntry.value:type_name -> plugin.ConfigValue
+	23,  // 109: plugin.ObjectObservation.AttributesEntry.value:type_name -> plugin.ConfigValue
+	7,   // 110: plugin.PluginControlService.WorkerStream:input_type -> plugin.WorkerToAdminMessage
+	8,   // 111: plugin.PluginControlService.WorkerStream:output_type -> plugin.AdminToWorkerMessage
+	111, // [111:112] is the sub-list for method output_type
+	110, // [110:111] is the sub-list for method input_type
+	110, // [110:110] is the sub-list for extension type_name
+	110, // [110:110] is the sub-list for extension extendee
+	0,   // [0:110] is the sub-list for field type_name
 }
 
 func init() { file_plugin_proto_init() }

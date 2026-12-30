@@ -66,17 +66,20 @@ const (
 )
 
 var (
-	miniOptions       MiniOptions
-	miniMasterOptions MasterOptions
-	miniFilerOptions  FilerOptions
-	miniS3Options     S3Options
-	miniWebDavOptions WebDavOption
-	miniAdminOptions  AdminOptions
+	miniOptions         MiniOptions
+	miniMasterOptions   MasterOptions
+	miniFilerOptions    FilerOptions
+	miniS3Options       S3Options
+	miniMqBrokerOptions MessageQueueBrokerOptions
+	miniWebDavOptions   WebDavOption
+	miniAdminOptions    AdminOptions
 	// Flags explicitly provided on the command line or via WEED_* env vars,
 	// captured before the saved options file is applied
 	explicitFlags                 map[string]bool
 	miniEnableWebDAV              *bool
+	miniWebDavAllowInsecureBind   *bool
 	miniEnableS3                  *bool
+	miniEnableMqBroker            *bool
 	miniEnableAdminUI             *bool
 	miniAdminWorkerBindIP         *string
 	miniS3IamReadOnly             *bool
@@ -225,6 +228,9 @@ func miniStartupServices() []string {
 		if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
 			services = append(services, "Lance")
 		}
+		if miniEnableMqBroker != nil && *miniEnableMqBroker {
+			services = append(services, "MQ Broker")
+		}
 	}
 	services = append(services, "Admin")
 	return services
@@ -349,7 +355,7 @@ var cmdMini = &Command{
 	Long: `start a complete SeaweedFS setup with all components optimized for small/dev use cases
 
 This command starts all components in one process (master, volume, filer,
-S3 gateway, WebDAV gateway, and Admin UI).
+S3 gateway with its message queue broker, WebDAV gateway, and Admin UI).
 
 All settings are optimized for small/dev use cases:
 - Volume size limit: auto configured based on disk space (64MB-1024MB)
@@ -379,6 +385,7 @@ After starting, you can access:
 - Iceberg Catalog: http://localhost:8181
 - WebDAV:          http://localhost:7333
 - Admin UI:        http://localhost:12535
+- MQ Broker:       localhost:17777 (gRPC; -mq.broker=false to turn off)
 
 S3 Access:
 The S3 endpoint is available at http://localhost:8333. For client
@@ -419,7 +426,7 @@ var (
 	miniS3AutoCreateBucket          = cmdMini.Flag.Bool("s3.autoCreateBucket", true, "create the bucket on upload if it does not exist, for admin identities only")
 	miniBucket                      = cmdMini.Flag.String("bucket", "", "comma-separated S3 bucket names to create on startup if they do not already exist; leave empty to skip. Falls back to S3_BUCKET env var.")
 	miniTableBucket                 = cmdMini.Flag.String("tableBucket", "", "comma-separated S3 Tables buckets to create on startup if they do not already exist, each name[:FORMAT] with FORMAT one of ICEBERG (default) or LANCE, e.g. warehouse,vectors:LANCE; leave empty to skip. Falls back to S3_TABLE_BUCKET env var.")
-	miniVector                      = cmdMini.Flag.Bool("vector", false, "start the weed-vector engine for vector indexes and search")
+	miniVector                      = cmdMini.Flag.Bool("vector", true, "start the weed-vector engine for vector indexes and search, and the weed-worker that builds its indexes, when they are installed")
 	miniVectorBinary                = cmdMini.Flag.String("vector.binary", "weed-vector", "path to the vector engine binary")
 	miniVectorPort                  = cmdMini.Flag.Int("vector.port", 8090, "vector engine gRPC port")
 	miniVectorMetricsPort           = cmdMini.Flag.Int("vector.metricsPort", 0, "optional vector HTTP health and metrics port")
@@ -453,7 +460,7 @@ func initMiniMasterFlags() {
 	miniMasterOptions.portGrpc = cmdMini.Flag.Int("master.port.grpc", 0, "master server grpc listen port")
 	miniMasterOptions.metaFolder = cmdMini.Flag.String("master.dir", "", "data directory to store meta data, default to same as -dir specified")
 	miniMasterOptions.peers = cmdMini.Flag.String("master.peers", "", "all master nodes in comma separated ip:masterPort list (default: none for single master)")
-	miniMasterOptions.volumeSizeLimitMB = cmdMini.Flag.Uint("master.volumeSizeLimitMB", defaultMiniVolumeSizeMB, "Master stops directing writes to oversized volumes (default: 128MB for mini)")
+	miniMasterOptions.volumeSizeLimitMB = cmdMini.Flag.Uint("master.volumeSizeLimitMB", defaultMiniVolumeSizeMB, "Master stops directing writes to oversized volumes (mini picks about 1% of the -dir disk capacity, rounded up to a power of 2 within 64MB-1024MB; the listed default applies only when the disk size is unknown)")
 	miniMasterOptions.volumePreallocate = cmdMini.Flag.Bool("master.volumePreallocate", false, "Preallocate disk space for volumes.")
 	miniMasterOptions.maxParallelVacuumPerServer = cmdMini.Flag.Int("master.maxParallelVacuumPerServer", 1, "maximum number of volumes to vacuum in parallel on one volume server; 0 for no limit (deprecated, use master.vacuum.max_parallel_per_server in master.toml)")
 	miniMasterOptions.vacuumIntervalSeconds = cmdMini.Flag.Int("master.vacuumIntervalSeconds", 840, "seconds between automatic vacuum sweeps")
@@ -486,7 +493,7 @@ func initMiniFilerFlags() {
 	miniFilerOptions.saveToFilerLimit = cmdMini.Flag.Int("filer.saveToFilerLimit", 0, "files smaller than this limit will be saved in filer store")
 	miniFilerOptions.concurrentUploadLimitMB = cmdMini.Flag.Int("filer.concurrentUploadLimitMB", 0, "limit total concurrent upload size")
 	miniFilerOptions.concurrentFileUploadLimit = cmdMini.Flag.Int("filer.concurrentFileUploadLimit", 0, "limit number of concurrent file uploads")
-	miniFilerOptions.inflightUploadDataTimeout = cmdMini.Flag.Duration("filer.inflightUploadDataTimeout", 60*time.Second, "how long an upload waits for a slot under the concurrent upload limits before it is rejected with 429, 0 means no limit")
+	miniFilerOptions.inflightUploadDataTimeout = cmdMini.Flag.Duration("filer.inflightUploadDataTimeout", 60*time.Second, "how long an upload waits for a slot under the concurrent upload limits before it is rejected with 503 and Retry-After, 0 means no limit")
 	miniFilerOptions.localSocket = cmdMini.Flag.String("filer.localSocket", "", "default to /tmp/seaweedfs-filer-<port>.sock")
 	miniFilerOptions.showUIDirectoryDelete = cmdMini.Flag.Bool("filer.ui.deleteDir", true, "enable filer UI show delete directory button")
 	miniFilerOptions.downloadMaxMBps = cmdMini.Flag.Int("filer.downloadMaxMBps", 0, "download max speed for each download request, in MB per second")
@@ -497,6 +504,9 @@ func initMiniFilerFlags() {
 	miniFilerOptions.tusMaxSizeMB = cmdMini.Flag.Int("filer.tusMaxSizeMB", 5*1024, "maximum TUS upload size in MB")
 	miniFilerOptions.tusSessionExpiry = cmdMini.Flag.Duration("filer.tusSessionExpiry", 24*time.Hour, "incomplete TUS upload sessions are cleaned up after this duration")
 	miniFilerOptions.allowUntrustedRemoteEndpoints = cmdMini.Flag.Bool("filer.allowUntrustedRemoteEndpoints", false, allowUntrustedRemoteEndpointsUsage)
+	miniFilerOptions.remoteLazyFetch = cmdMini.Flag.Bool("filer.remoteLazyFetch", true, remoteLazyFetchUsage)
+	miniFilerOptions.digest = cmdMini.Flag.String("filer.digest", "", filerDigestUsage)
+	miniFilerOptions.assignBatch = cmdMini.Flag.Bool("filer.assignBatch", true, assignBatchUsage)
 	miniFilerOptions.remoteCacheEvictThreshold = cmdMini.Flag.Float64("filer.remoteCacheEvictThreshold", 0.9, "evict remote-cached objects (oldest first) when any volume disk exceeds this usage fraction; 0 disables")
 	miniFilerOptions.idleTimeout = cmdMini.Flag.Int("filer.idleTimeout", 10, "connection idle seconds")
 }
@@ -514,6 +524,7 @@ func initMiniVolumeFlags() {
 	miniOptions.v.tags = cmdMini.Flag.String("volume.tags", "", "comma-separated tag groups per data dir; each group uses ':' (e.g. fast:ssd,archive)")
 	miniOptions.v.fixJpgOrientation = cmdMini.Flag.Bool("volume.images.fix.orientation", false, "Adjust jpg orientation when uploading.")
 	miniOptions.v.readMode = cmdMini.Flag.String("volume.readMode", "proxy", "[local|proxy|redirect] how to deal with non-local volume: 'not found|read in remote node|redirect volume location'.")
+	miniOptions.v.datReadMode = cmdMini.Flag.String("volume.dat.readMode", "buffered", "<experimental> how volume .dat files are read: [buffered|random|dontcache|direct]. random disables readahead, dontcache drops pages after each read (Linux 6.14+), direct uses O_DIRECT; all but buffered are Linux-only")
 	miniOptions.v.compactionMBPerSecond = cmdMini.Flag.Int("volume.compactionMBps", 0, "limit compaction speed in mega bytes per second")
 	miniOptions.v.maintenanceMBPerSecond = cmdMini.Flag.Int("volume.maintenanceMBps", 0, "limit maintenance IO rate in MB/s")
 	miniOptions.v.maxParallelVacuumCommits = cmdMini.Flag.Int("volume.compactionMaxParallelCommits", 0, "limit how many vacuum commits run at once on this server; queued commits hold no volume lock. 0 means unlimited")
@@ -523,7 +534,7 @@ func initMiniVolumeFlags() {
 	miniOptions.v.concurrentDownloadLimitMB = cmdMini.Flag.Int("volume.concurrentDownloadLimitMB", 0, "limit total concurrent download size; reads over the limit are sent to a replica unless volume.readMode is local")
 	miniOptions.v.pprof = cmdMini.Flag.Bool("volume.pprof", false, "enable pprof http handlers")
 	miniOptions.v.idxFolder = cmdMini.Flag.String("volume.dir.idx", "", "directory to store .idx files")
-	miniOptions.v.inflightUploadDataTimeout = cmdMini.Flag.Duration("volume.inflightUploadDataTimeout", 60*time.Second, "inflight upload data wait timeout")
+	miniOptions.v.inflightUploadDataTimeout = cmdMini.Flag.Duration("volume.inflightUploadDataTimeout", 60*time.Second, "how long a client upload waits for room under -volume.concurrentUploadLimitMB before it is rejected with 503 and Retry-After; client writes wait at most 5s, and 0 means that 5s cap; primary-to-replica forwards are never refused")
 	miniOptions.v.inflightDownloadDataTimeout = cmdMini.Flag.Duration("volume.inflightDownloadDataTimeout", 60*time.Second, "inflight download data wait timeout")
 	miniOptions.v.hasSlowRead = cmdMini.Flag.Bool("volume.hasSlowRead", true, "if true, prevents slow reads from blocking other requests")
 	miniOptions.v.readBufferSizeMB = cmdMini.Flag.Int("volume.readBufferSizeMB", 4, "read buffer size in MB")
@@ -544,6 +555,7 @@ func initMiniS3Flags() {
 	miniS3Options.portLance = cmdMini.Flag.Int("s3.port.lance", 9101, "Lance Namespace server listen port (0 to disable)")
 	miniS3Options.icebergCredentialRole = cmdMini.Flag.String("s3.iceberg.credentialRole", "", "IAM role ARN the Iceberg catalog assumes to vend table-scoped credentials (empty disables vending)")
 	miniS3Options.icebergCredentialDuration = cmdMini.Flag.Int("s3.iceberg.credentialDurationSeconds", 3600, "lifetime of credentials vended by the Iceberg catalog")
+	miniS3Options.icebergCredentialMinDuration = cmdMini.Flag.Int("s3.iceberg.credentialMinDurationSeconds", 900, "shortest session a client may ask the Iceberg catalog to vend (header X-SeaweedFS-Credential-Duration-Seconds); 1-900, other STS actions keep 900")
 	miniS3Options.domainName = cmdMini.Flag.String("s3.domainName", "", "suffix of the host name in comma separated list, {bucket}.{domainName}")
 	miniS3Options.allowedOrigins = cmdMini.Flag.String("s3.allowedOrigins", "*", "comma separated list of allowed origins")
 	miniS3Options.tlsPrivateKey = cmdMini.Flag.String("s3.key.file", "", "path to the TLS private key file")
@@ -567,6 +579,7 @@ func initMiniS3Flags() {
 	miniS3Options.auditLogConfig = cmdMini.Flag.String("s3.auditLogConfig", "", "path to the audit log config file")
 	miniS3Options.allowDeleteBucketNotEmpty = miniS3AllowDeleteBucketNotEmpty
 	miniS3Options.autoCreateBucket = miniS3AutoCreateBucket
+	miniS3Options.region = cmdMini.Flag.String("s3.region", "", "the region clients must sign for, e.g. eu-west-1. Signatures scoped to another region are refused with the region named in the error, and it is the region GetBucketLocation and the Iceberg and Lance catalogs report. Empty accepts any region. Falls back to S3_REGION env var.")
 	miniS3Options.externalUrl = cmdMini.Flag.String("s3.externalUrl", "", "the external URL clients use to connect (e.g. https://api.example.com:9000). Advertised to Iceberg and Lance clients, and tried first when verifying S3 signatures behind a reverse proxy. Falls back to S3_EXTERNAL_URL env var.")
 	miniS3Options.defaultFileMode = cmdMini.Flag.String("s3.defaultFileMode", "", "default file mode for S3 uploaded objects, e.g. 0660, 0644, 0666")
 	miniS3Options.cacheSizeMB = cmdMini.Flag.Int64("s3.cacheCapacityMB", 0, "in-memory chunk cache capacity in MB for S3 GETs shared across requests (0 disables)")
@@ -581,6 +594,36 @@ func initMiniS3Flags() {
 	// In mini mode, S3 uses the shared debug server started at line 681, not its own separate debug server
 	miniS3Options.debug = new(bool) // explicitly false
 	miniS3Options.debugPort = cmdMini.Flag.Int("s3.debug.port", 6060, "http port for debugging (unused in mini mode)")
+	miniEnableMqBroker = cmdMini.Flag.Bool("mq.broker", true, "start a message queue broker beside the S3 gateway, on its own gRPC port, with or without grpc.msg_broker TLS")
+	miniMqBrokerOptions.port = cmdMini.Flag.Int("mq.broker.port", defaultMqBrokerPort, "message queue broker gRPC listen port")
+}
+
+// miniRunsMqBroker reports whether mini starts the broker beside its S3 gateway.
+func miniRunsMqBroker() bool {
+	return *miniEnableS3 && *miniEnableMqBroker
+}
+
+// miniMqBrokerAddress is the broker address for the welcome banner, or empty
+// when the broker is off or did not bind.
+func miniMqBrokerAddress() string {
+	if !miniRunsMqBroker() || !miniMqBrokerOptions.bound.Load() {
+		return ""
+	}
+	return util.JoinHostPort(*miniIp, *miniMqBrokerOptions.port)
+}
+
+// setMiniExpectedReporter mirrors a single-master weed server: the embedded
+// volume server's first clean inventory collapses the post-mint allocation
+// hold to a confirm pulse, while volume servers started later against this
+// master are still admitted. Multi-master minis keep the regular hold.
+// Re-derived on every run: the package-level options survive in-process
+// reruns, so a multi-master mini after a single-master one must not inherit
+// the expected reporter.
+func setMiniExpectedReporter() {
+	miniMasterOptions.expectedReporterAddr = ""
+	if isSingleMasterMode(*miniMasterOptions.peers) {
+		miniMasterOptions.expectedReporterAddr = util.JoinHostPort(*miniIp, *miniOptions.v.port)
+	}
 }
 
 // initMiniWebDAVFlags initializes WebDAV server flag options
@@ -596,6 +639,7 @@ func initMiniWebDAVFlags() {
 	miniWebDavOptions.maxMB = cmdMini.Flag.Int("webdav.maxMB", 4, "split files larger than the limit")
 	miniWebDavOptions.filerRootPath = cmdMini.Flag.String("webdav.filer.path", "/", "use this remote path from filer server")
 	miniWebDavOptions.idleTimeout = cmdMini.Flag.Int("webdav.idleTimeout", 10, "connection idle seconds")
+	miniWebDavAllowInsecureBind = cmdMini.Flag.Bool("webdav.allowInsecureBind", true, "INSECURE: allow WebDAV without [webdav.basic_auth] to bind to -ip.bind; set to false to keep it on loopback")
 }
 
 // initMiniAdminFlags initializes Admin server flag options
@@ -611,7 +655,7 @@ func initMiniAdminFlags() {
 	miniAdminOptions.adminPassword = cmdMini.Flag.String("admin.password", "", "admin interface password (if empty, auth is disabled)")
 	miniAdminOptions.readOnlyUser = cmdMini.Flag.String("admin.readOnlyUser", "", "read-only user username (optional, for view-only access)")
 	miniAdminOptions.readOnlyPassword = cmdMini.Flag.String("admin.readOnlyPassword", "", "read-only user password (optional, for view-only access; requires admin.password to be set)")
-	miniAdminOptions.allowInsecureBind = cmdMini.Flag.Bool("admin.allowInsecureBind", false, "INSECURE: allow the unauthenticated admin interface to bind to -ip.bind instead of loopback")
+	miniAdminOptions.allowInsecureBind = cmdMini.Flag.Bool("admin.allowInsecureBind", true, "INSECURE: allow the unauthenticated admin interface to bind to -ip.bind; set to false to keep it on loopback")
 	miniAdminWorkerBindIP = cmdMini.Flag.String("admin.worker.ip", "127.0.0.1", "worker gRPC bind address; expose only with grpc.admin mTLS configured")
 	miniAdminOptions.urlPrefix = cmdMini.Flag.String("admin.urlPrefix", "", "URL path prefix when running the admin UI behind a reverse proxy under a subdirectory (e.g. /seaweedfs)")
 	miniAdminOptions.uploadMaxSizeMB = cmdMini.Flag.Int("admin.uploadMaxSizeMB", dash.DefaultUploadMaxSizeMB, "maximum total size in MB of one file browser upload (0 for no limit)")
@@ -716,7 +760,7 @@ func quietMiniLogs() {
 // ensureMiniDevSSES3Keys silences two startup messages that would otherwise
 // dominate mini's output even with quietMiniLogs():
 //
-//  1. the SSE-S3 "KEK will be stored in plaintext" warning from s3_sse_s3.go
+//  1. the SSE-S3 "KEK will be stored in plaintext" warning from s3_sse/key_manager.go
 //     (cleared by providing s3.sse.kek.passphrase), and
 //  2. the IAM "no signing key found for STS service" error from s3api_server.go
 //     (cleared by populating the SSE-S3 master KEK so the IAM loader's fallback
@@ -742,7 +786,7 @@ func ensureMiniDevSSES3Keys(dataFolder string) {
 	}
 
 	// (1) KEK passphrase — wraps the KEK on the filer at rest, also gates the
-	//     plaintext-KEK warning at s3_sse_s3.go:862. Any non-empty string works.
+	//     plaintext-KEK warning in s3_sse/key_manager.go. Any non-empty string works.
 	if util.GetViper().GetString("s3.sse.kek.passphrase") == "" && os.Getenv("WEED_S3_SSE_KEK_PASSPHRASE") == "" {
 		if pp := loadOrCreateMiniHexSecret(filepath.Join(topDir, ".mini_kek_passphrase"), 32); pp != "" {
 			_ = os.Setenv("WEED_S3_SSE_KEK_PASSPHRASE", pp)
@@ -965,6 +1009,16 @@ func ensureAllPortsAvailableOnIP(bindIp string, listenOnLocalhost bool) error {
 			}{miniS3Options.portLance, "Lance", "s3.port.lance", nil, listenOnLocalhost})
 		}
 	}
+	if miniRunsMqBroker() {
+		// The broker port is itself gRPC; there is no derived port to reserve.
+		portConfigs = append(portConfigs, struct {
+			port      *int
+			name      string
+			flagName  string
+			grpcPtr   *int
+			localhost bool
+		}{miniMqBrokerOptions.port, "MQ Broker", "mq.broker.port", nil, listenOnLocalhost})
+	}
 	if *miniVector {
 		portConfigs = append(portConfigs, struct {
 			port      *int
@@ -1003,14 +1057,21 @@ func ensureAllPortsAvailableOnIP(bindIp string, listenOnLocalhost bool) error {
 
 	// First, reserve all gRPC ports that will be calculated to prevent HTTP port allocation from using them
 	// This prevents collisions like: HTTP port moves to X, then gRPC port is calculated as Y where Y == X
-	reservedPorts := make(map[int]bool)
-	for _, config := range portConfigs {
-		if config.grpcPtr != nil && *config.grpcPtr == 0 {
-			// This gRPC port will be calculated as httpPort + GrpcPortOffset
-			calculatedGrpcPort := *config.port + GrpcPortOffset
-			reservedPorts[calculatedGrpcPort] = true
+	reserveGrpcPorts := func() map[int]bool {
+		reserved := make(map[int]bool)
+		for _, config := range portConfigs {
+			if config.grpcPtr != nil && *config.grpcPtr == 0 {
+				// This gRPC port will be calculated as httpPort + GrpcPortOffset
+				reserved[*config.port+GrpcPortOffset] = true
+			} else if config.grpcPtr != nil {
+				// A gRPC port given outright is reserved too, or a port without a
+				// gRPC companion (the broker's) could take it first.
+				reserved[*config.grpcPtr] = true
+			}
 		}
+		return reserved
 	}
+	reservedPorts := reserveGrpcPorts()
 
 	chosenPorts := make(map[int]string)
 	for _, config := range portConfigs {
@@ -1034,6 +1095,9 @@ func ensureAllPortsAvailableOnIP(bindIp string, listenOnLocalhost bool) error {
 		if config.name == "Admin" {
 			checkIP = adminBindIP
 		}
+		if config.name == "WebDAV" {
+			checkIP = miniWebDavBindIP(bindIp)
+		}
 		original := *config.port
 		unavailablePorts := maps.Clone(reservedPorts)
 		for port, flag := range chosenPorts {
@@ -1048,10 +1112,10 @@ func ensureAllPortsAvailableOnIP(bindIp string, listenOnLocalhost bool) error {
 		if *config.port > 0 {
 			chosenPorts[*config.port] = config.flagName
 		}
-		// If port was changed, update the reserved gRPC ports mapping
+		// If port was changed, rebuild the reserved gRPC ports: the old derived
+		// port may also be another service's explicit gRPC port.
 		if *config.port != original && config.grpcPtr != nil && *config.grpcPtr == 0 {
-			delete(reservedPorts, original+GrpcPortOffset)
-			reservedPorts[*config.port+GrpcPortOffset] = true
+			reservedPorts = reserveGrpcPorts()
 		}
 	}
 
@@ -1157,6 +1221,9 @@ func initializeGrpcPortsOnIP(bindIp string, listenOnLocalhost bool) map[int]bool
 		if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
 			allocatedPorts[*miniS3Options.portLance] = true
 		}
+	}
+	if miniRunsMqBroker() {
+		allocatedPorts[*miniMqBrokerOptions.port] = true
 	}
 
 	if *miniVector {
@@ -1436,6 +1503,7 @@ func runMini(cmd *Command, args []string) bool {
 	// flag (-v / -logtostderr / -alsologtostderr / -stderrthreshold) so they
 	// can opt back into verbose output.
 	quietMiniLogs()
+	util.LogTransparentHugePages()
 
 	// Capture which flags were explicitly provided on the command line or via
 	// WEED_* env vars BEFORE the saved options file is applied. Saved options
@@ -1484,6 +1552,7 @@ func runMini(cmd *Command, args []string) bool {
 	// plaintext-KEK warning and the IAM "no signing key" error don't fire.
 	// Does nothing for keys the operator has already configured.
 	ensureMiniDevSSES3Keys(*miniDataFolders)
+	prepareMiniVector()
 
 	*miniOptions.cpuprofile = util.ResolvePath(*miniOptions.cpuprofile)
 	*miniOptions.memprofile = util.ResolvePath(*miniOptions.memprofile)
@@ -1542,7 +1611,18 @@ func runMini(cmd *Command, args []string) bool {
 	miniS3Options.ip = miniIp
 	miniS3Options.bindIp = miniBindIp
 	miniS3Options.listenOnLocalhost = &listenOnLocalhost
-	miniWebDavOptions.ipBind = miniBindIp
+	miniS3Options.mqBroker = nil
+	miniMqBrokerOptions.bound.Store(false)
+	if miniRunsMqBroker() {
+		miniS3Options.mqBroker = miniS3Options.brokerBeside(&miniMqBrokerOptions)
+		miniMqBrokerOptions.dataCenter = miniDataCenter
+		miniMqBrokerOptions.rack = miniRack
+	}
+	webDavBindIP := miniWebDavBindIP(*miniBindIp)
+	if *miniEnableWebDAV && webDavBindIP != *miniBindIp {
+		glog.Warningf("WebDAV has no authentication; binding it to %s instead of %s. Set [webdav.basic_auth] in security.toml, or use -webdav.allowInsecureBind to keep the network bind.", webDavBindIP, *miniBindIp)
+	}
+	miniWebDavOptions.ipBind = &webDavBindIP
 	miniOptions.v.ip = miniIp
 	miniOptions.v.bindIp = miniBindIp
 	miniOptions.v.listenOnLocalhost = &listenOnLocalhost
@@ -1638,23 +1718,8 @@ func runMini(cmd *Command, args []string) bool {
 	// tear those services down too. On Ctrl+C they rely on their own
 	// OnInterrupt hooks (see grace's LIFO ordering).
 	miniMasterOptions.shutdownCtx = MiniClusterCtx
-	// In single-master mode mini's embedded volume server is the only reporter
-	// of prior cluster state; its first heartbeat already carries the full
-	// inventory, so the post-mint allocation hold ends there instead of
-	// running the whole warmup window on every fresh start. The master pins
-	// the embedded address and refuses any other volume server, keeping the
-	// single-reporter assumption true. Multi-master minis can field
-	// late-reporting volume servers and keep the regular hold.
-	// Both fields are re-derived on every run: the package-level options
-	// survive in-process reruns, so a multi-master mini after a
-	// single-master one must not inherit the release or the stale pin.
-	singleMaster := isSingleMasterMode(*miniMasterOptions.peers)
-	miniMasterOptions.releaseAllocOnFirstReport = singleMaster
-	miniMasterOptions.singleReporterAddr = ""
-	miniFilerOptions.skipEmptyMembershipConfirm = singleMaster
-	if singleMaster {
-		miniMasterOptions.singleReporterAddr = util.JoinHostPort(*miniIp, *miniOptions.v.port)
-	}
+	setMiniExpectedReporter()
+	miniFilerOptions.skipEmptyMembershipConfirm = isSingleMasterMode(*miniMasterOptions.peers)
 	miniOptions.v.shutdownCtx = MiniClusterCtx
 	miniFilerOptions.shutdownCtx = MiniClusterCtx
 	// Mini is a small/dev setup with short-lived RPCs; cap the filer's
@@ -1731,9 +1796,9 @@ func runMini(cmd *Command, args []string) bool {
 	}
 	if *miniVector {
 		if err := startMiniVector(); err != nil {
-			glog.Errorf("start vector engine: %v", err)
-			triggerMiniClientsShutdown(5 * time.Second)
-			return false
+			glog.Errorf("vector engine not started, continuing without vector search: %v", err)
+		} else if err := startMiniVectorWorker(); err != nil {
+			glog.Errorf("weed-worker not started, continuing without vector index maintenance: %v", err)
 		}
 	}
 
@@ -1755,6 +1820,8 @@ func runMini(cmd *Command, args []string) bool {
 
 // startMiniServices starts all mini services with proper dependency coordination
 func startMiniServices(miniWhiteList []string, allServicesReady chan struct{}) {
+	applyFilerDigest(*miniFilerOptions.digest)
+
 	// Determine bind IP for health checks
 	bindIp := getBindIp()
 
@@ -1809,6 +1876,9 @@ func startMiniServices(miniWhiteList []string, allServicesReady chan struct{}) {
 			if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
 				defer reportMiniStopped("Lance")
 			}
+			if miniRunsMqBroker() {
+				defer reportMiniStopped("MQ Broker")
+			}
 			startMiniService("S3", startS3Service, *miniS3Options.port)
 		}()
 	}
@@ -1859,9 +1929,22 @@ func startMiniServices(miniWhiteList []string, allServicesReady chan struct{}) {
 				glog.Warningf("Lance namespace server on port %d did not start; see S3 startup log", *miniS3Options.portLance)
 			}
 		}
+		if miniRunsMqBroker() {
+			// The S3 gateway binds the broker before it serves, so this is final.
+			if miniMqBrokerOptions.bound.Load() {
+				if miniProgressBoard != nil {
+					miniProgressBoard.ready("MQ Broker")
+				}
+			} else {
+				if miniProgressBoard != nil {
+					miniProgressBoard.failed("MQ Broker")
+				}
+				glog.Warningf("message queue broker on port %d did not start; see S3 startup log", *miniMqBrokerOptions.port)
+			}
+		}
 	}
 	if *miniEnableWebDAV {
-		waitForServiceReady("WebDAV", *miniWebDavOptions.port, bindIp)
+		waitForServiceReady("WebDAV", *miniWebDavOptions.port, *miniWebDavOptions.ipBind)
 	}
 
 	// Start Admin with worker (depends on master, filer, S3, WebDAV)
@@ -1928,12 +2011,18 @@ func applyMiniAdminCredentialFallback(options *AdminOptions) {
 }
 
 // miniAdminBindIP selects a loopback HTTP bind unless Admin authentication,
-// mTLS, or an explicit insecure opt-out permits the requested address.
+// mTLS, or allowInsecure (mini's default) permits the requested address.
 func miniAdminBindIP(requestedIP string, passwordConfigured, mtlsConfigured, allowInsecure bool) string {
 	if isLoopbackIp(requestedIP) || passwordConfigured || mtlsConfigured || allowInsecure {
 		return requestedIP
 	}
 	return "127.0.0.1"
+}
+
+// miniWebDavBindIP keeps WebDAV on loopback unless [webdav.basic_auth] or
+// -webdav.allowInsecureBind (the default) permits the requested address.
+func miniWebDavBindIP(requestedIP string) string {
+	return miniAdminBindIP(requestedIP, webDavBasicAuth() != nil, false, *miniWebDavAllowInsecureBind)
 }
 
 func miniAdminEffectiveBindIP(requestedIP string) string {
@@ -2359,15 +2448,26 @@ func printWelcomeMessage() {
 	fmt.Fprintf(&sb, "    Volume Server:   http://%s:%d\n", *miniIp, *miniOptions.v.port)
 	fmt.Fprintf(&sb, "    Filer UI:        http://%s:%d\n", *miniIp, *miniFilerOptions.port)
 	if *miniEnableWebDAV {
-		fmt.Fprintf(&sb, "    WebDAV:          http://%s:%d\n", *miniIp, *miniWebDavOptions.port)
+		webDavIP := *miniIp
+		if isLoopbackIp(*miniWebDavOptions.ipBind) {
+			webDavIP = *miniWebDavOptions.ipBind
+		}
+		fmt.Fprintf(&sb, "    WebDAV:          http://%s:%d\n", webDavIP, *miniWebDavOptions.port)
 	}
 	if *miniEnableS3 {
-		fmt.Fprintf(&sb, "    S3 Endpoint:     http://%s:%d\n", *miniIp, *miniS3Options.port)
+		scheme := "http"
+		if miniS3Options.catalogTLS() {
+			scheme = "https"
+		}
+		fmt.Fprintf(&sb, "    S3 Endpoint:     %s://%s:%d\n", scheme, *miniIp, *miniS3Options.port)
 		if miniS3Options.portIceberg != nil && *miniS3Options.portIceberg > 0 {
-			fmt.Fprintf(&sb, "    Iceberg Catalog: http://%s:%d\n", *miniIp, *miniS3Options.portIceberg)
+			fmt.Fprintf(&sb, "    Iceberg Catalog: %s://%s:%d\n", scheme, *miniIp, *miniS3Options.portIceberg)
 		}
 		if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
-			fmt.Fprintf(&sb, "    Lance Namespace: http://%s:%d\n", *miniIp, *miniS3Options.portLance)
+			fmt.Fprintf(&sb, "    Lance Namespace: %s://%s:%d\n", scheme, *miniIp, *miniS3Options.portLance)
+		}
+		if addr := miniMqBrokerAddress(); addr != "" {
+			fmt.Fprintf(&sb, "    MQ Broker:       %s (gRPC)\n", addr)
 		}
 	}
 	if *miniEnableAdminUI {
@@ -2453,7 +2553,7 @@ func ensureMiniBuckets(bucketSpec string) error {
 	// Derive from miniClientsCtx so Ctrl+C cancels the bucket RPCs, and bound
 	// with a short timeout (per bucket) so a stalled filer cannot block the
 	// welcome message indefinitely.
-	return pb.WithGrpcFilerClient(false, 0, filerAddress, grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+	return pb.WithGrpcFilerClient(false, 0, filerAddress, grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 		for _, name := range names {
 			if err := s3bucket.VerifyS3BucketName(name); err != nil {
 				glog.Warningf("invalid bucket name %q: %v", name, err)
@@ -2531,7 +2631,7 @@ func createMiniTableBuckets(servable []tableBucketEntry) ([]tableBucketEntry, er
 	grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.client")
 
 	var ready []tableBucketEntry
-	err := pb.WithGrpcFilerClient(false, 0, filerAddress, grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+	err := pb.WithGrpcFilerClient(false, 0, filerAddress, grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 		manager := s3tables.NewManager()
 		mgrClient := s3tables.NewManagerClient(client)
 		for _, bucket := range servable {

@@ -113,6 +113,9 @@ const (
 	diskTimeout = 500 * time.Millisecond
 )
 
+// statDisk is a seam letting a test stand in a slow or stuck statfs.
+var statDisk = fillInDiskStatus
+
 func NewDiskStatus(path string) (disk *volume_server_pb.DiskStatus) {
 	disk = &volume_server_pb.DiskStatus{Dir: path}
 	fillInDiskStatus(disk)
@@ -120,6 +123,17 @@ func NewDiskStatus(path string) (disk *volume_server_pb.DiskStatus) {
 		glog.V(0).Infof("disk status: %v", disk)
 	}
 	return
+}
+
+// DiskUsage reads the size and free space of the disk holding path. Unlike
+// NewDiskStatus it returns the statfs error and logs nothing, for callers
+// that read it often. All is 0 where the platform cannot tell.
+func DiskUsage(path string) (*volume_server_pb.DiskStatus, error) {
+	disk := &volume_server_pb.DiskStatus{Dir: path}
+	if err := fillInDiskStatus(disk); err != nil {
+		return nil, err
+	}
+	return disk, nil
 }
 
 func NewDiskStatusOnStart(path string, config DiskIOProbeConfig) (disk *volume_server_pb.DiskStatus) {
@@ -137,9 +151,7 @@ func diskProbe(disk *volume_server_pb.DiskStatus, config DiskIOProbeConfig) {
 
 	state.mu.Lock()
 	if state.isChecking {
-		state.statFailureCount++
-		state.statSuccessCount = 0
-		state.lastStatErr = errors.New("statfs still in progress")
+		state.observeStatFailureLocked(errors.New("statfs still in progress"))
 		state.updateErrorLocked(disk, config)
 		state.applyLastGoodStatusLocked(disk)
 		state.mu.Unlock()
@@ -153,12 +165,21 @@ func diskProbe(disk *volume_server_pb.DiskStatus, config DiskIOProbeConfig) {
 
 	probe := &volume_server_pb.DiskStatus{Dir: disk.Dir}
 	ch := make(chan error, 1)
+	late := false
 	go func() {
-		err := fillInDiskStatus(probe)
+		err := statDisk(probe)
 		// Clear the flag only once statfs has actually returned, so a stuck disk
 		// keeps a single outstanding probe instead of spawning a new one each tick.
 		state.mu.Lock()
 		state.isChecking = false
+		if late {
+			if err != nil {
+				state.observeStatFailureLocked(err)
+			} else {
+				state.observeStatSuccessLocked(config)
+				state.rememberGoodStatusLocked(probe)
+			}
+		}
 		state.mu.Unlock()
 		ch <- err
 	}()
@@ -167,23 +188,24 @@ func diskProbe(disk *volume_server_pb.DiskStatus, config DiskIOProbeConfig) {
 	select {
 	case probeErr = <-ch:
 	case <-ctx.Done():
-		// Leave isChecking set; the probe goroutine clears it when statfs returns.
+		// A slow statfs is not a failed one: its result is recorded when it
+		// returns, and only a check that finds it still running counts.
 		state.mu.Lock()
-		state.statFailureCount++
-		state.statSuccessCount = 0
-		state.lastStatErr = errors.New("statfs timeout")
-		state.updateErrorLocked(disk, config)
-		state.applyLastGoodStatusLocked(disk)
+		if state.isChecking {
+			late = true
+			state.updateErrorLocked(disk, config)
+			state.applyLastGoodStatusLocked(disk)
+			state.mu.Unlock()
+			return
+		}
 		state.mu.Unlock()
-		return
+		probeErr = <-ch
 	}
 
 	state.mu.Lock()
 
 	if probeErr != nil {
-		state.statFailureCount++
-		state.statSuccessCount = 0
-		state.lastStatErr = probeErr
+		state.observeStatFailureLocked(probeErr)
 		state.updateErrorLocked(disk, config)
 		state.applyLastGoodStatusLocked(disk)
 		state.mu.Unlock()
@@ -436,6 +458,12 @@ func (s *diskState) observeLatencyLocked(latency time.Duration, failed bool, con
 
 	return slowPercent > recoverSlowPercent ||
 		errorPercent > recoverErrorPercent
+}
+
+func (s *diskState) observeStatFailureLocked(err error) {
+	s.statFailureCount++
+	s.statSuccessCount = 0
+	s.lastStatErr = err
 }
 
 func (s *diskState) observeStatSuccessLocked(config DiskIOProbeConfig) {

@@ -28,6 +28,8 @@ type options struct {
 	bto *gorocksdb.BlockBasedTableOptions
 	ro  *gorocksdb.ReadOptions
 	wo  *gorocksdb.WriteOptions
+	// syncWo is wo with sync, for writes the filer asks to make durable
+	syncWo *gorocksdb.WriteOptions
 }
 
 func (opt *options) init() {
@@ -35,6 +37,8 @@ func (opt *options) init() {
 	opt.bto = gorocksdb.NewDefaultBlockBasedTableOptions()
 	opt.ro = gorocksdb.NewDefaultReadOptions()
 	opt.wo = gorocksdb.NewDefaultWriteOptions()
+	opt.syncWo = gorocksdb.NewDefaultWriteOptions()
+	opt.syncWo.SetSync(true)
 }
 
 func (opt *options) close() {
@@ -42,6 +46,14 @@ func (opt *options) close() {
 	opt.bto.Destroy()
 	opt.ro.Destroy()
 	opt.wo.Destroy()
+	opt.syncWo.Destroy()
+}
+
+func (opt *options) writeOptions(ctx context.Context) *gorocksdb.WriteOptions {
+	if filer.SyncWrite(ctx) {
+		return opt.syncWo
+	}
+	return opt.wo
 }
 
 type RocksDBStore struct {
@@ -102,7 +114,7 @@ func (store *RocksDBStore) InsertEntry(ctx context.Context, entry *filer.Entry) 
 		return fmt.Errorf("encoding %s %+v: %v", entry.FullPath, entry.Attr, err)
 	}
 
-	err = store.db.Put(store.wo, key, value)
+	err = store.db.Put(store.writeOptions(ctx), key, value)
 
 	if err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
@@ -122,14 +134,13 @@ func (store *RocksDBStore) FindEntry(ctx context.Context, fullpath weed_util.Ful
 	dir, name := fullpath.DirAndName()
 	key := genKey(dir, name)
 	data, err := store.db.Get(store.ro, key)
-
-	if data == nil || !data.Exists() {
-		return nil, filer_pb.ErrNotFound
+	if err != nil {
+		return nil, fmt.Errorf("get %s : %v", fullpath, err)
 	}
 	defer data.Free()
 
-	if err != nil {
-		return nil, fmt.Errorf("get %s : %v", fullpath, err)
+	if !data.Exists() {
+		return nil, filer_pb.ErrNotFound
 	}
 
 	entry = &filer.Entry{
@@ -149,7 +160,7 @@ func (store *RocksDBStore) DeleteEntry(ctx context.Context, fullpath weed_util.F
 	dir, name := fullpath.DirAndName()
 	key := genKey(dir, name)
 
-	err = store.db.Delete(store.wo, key)
+	err = store.db.Delete(store.writeOptions(ctx), key)
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
@@ -177,7 +188,7 @@ func (store *RocksDBStore) DeleteFolderChildren(ctx context.Context, fullpath we
 		return fmt.Errorf("delete list %s : %v", fullpath, err)
 	}
 
-	err = store.db.Write(store.wo, batch)
+	err = store.db.Write(store.writeOptions(ctx), batch)
 
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
@@ -197,13 +208,6 @@ func enumerate(iter *gorocksdb.Iterator, prefix, lastKey []byte, includeLastKey 
 	i := int64(0)
 	for iter.Valid() {
 
-		if limit > 0 {
-			i++
-			if i > limit {
-				break
-			}
-		}
-
 		key := iter.Key().Data()
 
 		if !bytes.HasPrefix(key, prefix) {
@@ -218,6 +222,13 @@ func enumerate(iter *gorocksdb.Iterator, prefix, lastKey []byte, includeLastKey 
 		if fileName == startFileName && !includeLastKey {
 			iter.Next()
 			continue
+		}
+
+		if limit > 0 {
+			i++
+			if i > limit {
+				break
+			}
 		}
 
 		ret := fn(key, iter.Value().Data())
@@ -251,7 +262,7 @@ func (store *RocksDBStore) ListDirectoryPrefixedEntries(ctx context.Context, dir
 	defer ro.Destroy()
 	ro.SetFillCache(false)
 
-	var callbackErr error
+	var callbackErr, decodeErr error
 	iter := store.db.NewIterator(ro)
 	defer iter.Close()
 	err = enumerate(iter, directoryPrefix, lastFileStart, includeStartFile, limit, startFileName, func(key, value []byte) bool {
@@ -265,9 +276,8 @@ func (store *RocksDBStore) ListDirectoryPrefixedEntries(ctx context.Context, dir
 		lastFileName = fileName
 
 		// println("list", entry.FullPath, "chunks", len(entry.GetChunks()))
-		if decodeErr := entry.DecodeAttributesAndChunks(value); decodeErr != nil {
-			err = decodeErr
-			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, err)
+		if decodeErr = entry.DecodeAttributesAndChunks(value); decodeErr != nil {
+			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, decodeErr)
 			return false
 		}
 
@@ -292,6 +302,9 @@ func (store *RocksDBStore) ListDirectoryPrefixedEntries(ctx context.Context, dir
 		)
 	}
 
+	if decodeErr != nil {
+		err = decodeErr
+	}
 	if err != nil {
 		return lastFileName, fmt.Errorf("prefix list %s : %v", dirPath, err)
 	}

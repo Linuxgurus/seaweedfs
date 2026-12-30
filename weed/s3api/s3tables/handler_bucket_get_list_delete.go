@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -34,12 +35,31 @@ func (h *S3TablesHandler) handleGetTableBucket(w http.ResponseWriter, r *http.Re
 		return err
 	}
 
+	resp, _, err := h.getTableBucket(w, r, filerClient, bucketName)
+	if err != nil {
+		return err
+	}
+	h.writeJSON(w, http.StatusOK, resp)
+	return nil
+}
+
+// getTableBucket reads a table bucket's record and checks the caller may get
+// it, answering a failure on w as GetTableBucket does. It looks the bucket up
+// once and returns that entry too, for a caller that needs more of its
+// attributes than the record holds.
+func (h *S3TablesHandler) getTableBucket(w http.ResponseWriter, r *http.Request, filerClient FilerClient, bucketName string) (*GetTableBucketResponse, *filer_pb.Entry, error) {
 	bucketPath := GetTableBucketPath(bucketName)
 
+	var entry *filer_pb.Entry
 	var metadata tableBucketMetadata
 	var bucketPolicy string
-	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		data, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyMetadata)
+	var bucketTags map[string]string
+	err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		var err error
+		if entry, err = h.lookupEntry(r.Context(), client, bucketPath); err != nil {
+			return err
+		}
+		data, err := extendedAttr(entry, ExtendedKeyMetadata)
 		if err != nil {
 			return err
 		}
@@ -48,11 +68,16 @@ func (h *S3TablesHandler) handleGetTableBucket(w http.ResponseWriter, r *http.Re
 		}
 
 		// Fetch bucket policy if it exists
-		policyData, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyPolicy)
+		policyData, err := extendedAttr(entry, ExtendedKeyPolicy)
 		if err == nil {
 			bucketPolicy = string(policyData)
 		} else if !errors.Is(err, ErrAttributeNotFound) {
 			return fmt.Errorf("failed to fetch bucket policy: %v", err)
+		}
+		if h.readsBucketTags(r, bucketPolicy) {
+			if bucketTags, err = tagsFromEntry(entry); err != nil {
+				return err
+			}
 		}
 
 		return nil
@@ -64,7 +89,7 @@ func (h *S3TablesHandler) handleGetTableBucket(w http.ResponseWriter, r *http.Re
 		} else {
 			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to get table bucket: %v", err))
 		}
-		return err
+		return nil, nil, err
 	}
 
 	bucketARN := h.generateTableBucketARN(metadata.OwnerAccountID, bucketName)
@@ -75,24 +100,25 @@ func (h *S3TablesHandler) handleGetTableBucket(w http.ResponseWriter, r *http.Re
 		Subject:          callerSubject(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
+		TableBucketTags:  bucketTags,
+		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
+		ActionBoundary:   h.actionBoundaryFor(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchBucket, fmt.Sprintf("table bucket %s not found", bucketName))
-		return ErrAccessDenied
+		return nil, nil, ErrAccessDenied
 	}
 
-	resp := &GetTableBucketResponse{
+	return &GetTableBucketResponse{
 		ARN:                     h.generateTableBucketARN(metadata.OwnerAccountID, bucketName),
 		Name:                    metadata.Name,
 		OwnerAccountID:          metadata.OwnerAccountID,
 		CreatedAt:               metadata.CreatedAt,
 		Format:                  metadata.Format,
 		EncryptionConfiguration: metadata.EncryptionConfiguration,
-	}
-
-	h.writeJSON(w, http.StatusOK, resp)
-	return nil
+	}, entry, nil
 }
 
 // handleListTableBuckets lists all table buckets
@@ -183,15 +209,12 @@ func (h *S3TablesHandler) handleListTableBuckets(w http.ResponseWriter, r *http.
 					continue
 				}
 
-				bucketPath := GetTableBucketPath(entry.Entry.Name)
-				bucketPolicy := ""
-				policyData, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyPolicy)
-				if err != nil {
-					if !errors.Is(err, ErrAttributeNotFound) {
+				bucketPolicy := string(entry.Entry.Extended[ExtendedKeyPolicy])
+				var bucketTags map[string]string
+				if tagData, ok := entry.Entry.Extended[ExtendedKeyTags]; ok && h.readsBucketTags(r, bucketPolicy) {
+					if err := json.Unmarshal(tagData, &bucketTags); err != nil {
 						continue
 					}
-				} else {
-					bucketPolicy = string(policyData)
 				}
 
 				bucketARN := h.generateTableBucketARN(metadata.OwnerAccountID, entry.Entry.Name)
@@ -201,7 +224,11 @@ func (h *S3TablesHandler) handleListTableBuckets(w http.ResponseWriter, r *http.
 					Subject:          callerSubject(r),
 					IsLocalAccountID: h.localAccountIDs,
 					TableBucketName:  entry.Entry.Name,
+					TableBucketTags:  bucketTags,
+					ResourceTags:     bucketTags,
 					IdentityActions:  identityActions,
+					ActionBoundary:   h.actionBoundaryFor(r),
+					IdentityPolicy:   h.identityPolicyFor(r),
 					DefaultAllow:     h.defaultAllowFor(r),
 				}) {
 					continue
@@ -305,8 +332,12 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 		}
 	}()
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		// 1. Get metadata for ownership check
-		data, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyMetadata)
+		// 1. Get metadata, policy and tags for ownership check, from one lookup
+		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
+		if err != nil {
+			return err
+		}
+		data, err := extendedAttr(bucket, ExtendedKeyMetadata)
 		if err != nil {
 			return err
 		}
@@ -317,16 +348,12 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 			return filer_pb.ErrNotFound
 		}
 
-		// Fetch bucket policy if it exists
-		policyData, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyPolicy)
-		if err != nil {
-			if errors.Is(err, ErrAttributeNotFound) {
-				// No bucket policy set; proceed with empty bucketPolicy
-			} else {
-				return fmt.Errorf("failed to fetch bucket policy: %w", err)
+		bucketPolicy = policyFromEntry(bucket)
+		var bucketTags map[string]string
+		if h.readsBucketTags(r, bucketPolicy) {
+			if bucketTags, err = tagsFromEntry(bucket); err != nil {
+				return err
 			}
-		} else {
-			bucketPolicy = string(policyData)
 		}
 
 		bucketARN := h.generateTableBucketARN(metadata.OwnerAccountID, bucketName)
@@ -337,7 +364,11 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 			Subject:          callerSubject(r),
 			IsLocalAccountID: h.localAccountIDs,
 			TableBucketName:  bucketName,
+			TableBucketTags:  bucketTags,
+			ResourceTags:     bucketTags,
 			IdentityActions:  identityActions,
+			ActionBoundary:   h.actionBoundaryFor(r),
+			IdentityPolicy:   h.identityPolicyFor(r),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}) {
 			return NewAuthError("DeleteTableBucket", principal, fmt.Sprintf("not authorized to delete bucket %s", bucketName))
@@ -420,7 +451,7 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 			return nil
 		}
 		for _, leftover := range leftovers {
-			holdsFiles, err := h.dirHoldsFiles(r.Context(), client, path.Join(bucketPath, leftover.Name))
+			holdsFiles, err := DirHoldsFiles(r.Context(), client, path.Join(bucketPath, leftover.Name), time.Time{})
 			if err != nil {
 				return err
 			}

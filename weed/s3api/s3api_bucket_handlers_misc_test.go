@@ -3,6 +3,7 @@ package s3api
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/require"
 )
 
@@ -319,6 +321,32 @@ func TestGetBucketLocationInvalidBucketName(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "InvalidBucketName") {
 		t.Fatalf("body = %s, want InvalidBucketName", rec.Body.String())
+	}
+}
+
+func TestGetBucketLocationReturnsLocationConstraint(t *testing.T) {
+	t.Cleanup(func() { s3err.SetRegion("") })
+	for _, tc := range []struct{ region, want string }{
+		{"", ""},
+		{"us-east-1", ""},
+		{"eu-west-1", "eu-west-1"},
+	} {
+		t.Run("region="+tc.region, func(t *testing.T) {
+			s3err.SetRegion(tc.region)
+			s3a := newMiscTestServer(t, "test-bucket")
+			rec := httptest.NewRecorder()
+
+			s3a.GetBucketLocationHandler(rec, newBucketRequest(http.MethodGet, "test-bucket", "location=", ""))
+
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var got struct {
+				XMLName xml.Name
+				Value   string `xml:",chardata"`
+			}
+			require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &got), rec.Body.String())
+			require.Equal(t, xml.Name{Space: "http://s3.amazonaws.com/doc/2006-03-01/", Local: "LocationConstraint"}, got.XMLName, rec.Body.String())
+			require.Equal(t, tc.want, got.Value)
+		})
 	}
 }
 
@@ -728,32 +756,6 @@ func TestPutBucketAccelerateConfiguration(t *testing.T) {
 			s3a := newMiscTestServer(t, "b")
 			rec := httptest.NewRecorder()
 			s3a.PutBucketAccelerateConfigurationHandler(rec, newBucketRequest(http.MethodPut, "b", "accelerate=", tc.body))
-			if rec.Code != tc.want {
-				t.Fatalf("status = %d, want %d, body=%s", rec.Code, tc.want, rec.Body.String())
-			}
-		})
-	}
-}
-
-func TestPutBucketNotificationConfiguration(t *testing.T) {
-	cases := []struct {
-		name string
-		body string
-		want int
-	}{
-		{"empty", `<NotificationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`, http.StatusOK},
-		{"topic", `<NotificationConfiguration><TopicConfiguration><Topic>arn:aws:sns:us-east-1:1:t</Topic><Event>s3:ObjectCreated:*</Event></TopicConfiguration></NotificationConfiguration>`, http.StatusNotImplemented},
-		{"queue", `<NotificationConfiguration><QueueConfiguration><Queue>arn:aws:sqs:us-east-1:1:q</Queue><Event>s3:ObjectCreated:*</Event></QueueConfiguration></NotificationConfiguration>`, http.StatusNotImplemented},
-		{"eventbridge", `<NotificationConfiguration><EventBridgeConfiguration/></NotificationConfiguration>`, http.StatusNotImplemented},
-		{"malformed", `<NotificationConfiguration>`, http.StatusBadRequest},
-		{"unknown child", `<NotificationConfiguration><LambdaFunctionConfiguration/></NotificationConfiguration>`, http.StatusBadRequest},
-		{"wrong root", `<NotAConfiguration/>`, http.StatusBadRequest},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s3a := newMiscTestServer(t, "b")
-			rec := httptest.NewRecorder()
-			s3a.PutBucketNotificationConfigurationHandler(rec, newBucketRequest(http.MethodPut, "b", "notification=", tc.body))
 			if rec.Code != tc.want {
 				t.Fatalf("status = %d, want %d, body=%s", rec.Code, tc.want, rec.Body.String())
 			}

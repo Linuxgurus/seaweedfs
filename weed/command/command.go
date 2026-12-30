@@ -30,6 +30,8 @@ var Commands = []*Command{
 	cmdFilerSynchronize,
 	cmdFilerSyncVerify,
 	cmdFix,
+	cmdFixRecover,
+	cmdFragmentation,
 	cmdFuse,
 	cmdIam,
 	cmdImage,

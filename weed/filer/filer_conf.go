@@ -15,6 +15,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/viant/ptrie"
 	jsonpb "google.golang.org/protobuf/encoding/protojson"
@@ -25,6 +26,7 @@ const (
 	DirectoryEtcRoot      = "/etc/"
 	DirectoryEtcSeaweedFS = "/etc/seaweedfs"
 	DirectoryEtcRemote    = "/etc/remote"
+	SyncCursorDir         = DirectoryEtcSeaweedFS + "/filer_sync"
 	FilerConfName         = "filer.conf"
 	IamConfigDirectory    = "/etc/iam"
 	IamIdentityFile       = "identity.json"
@@ -42,14 +44,20 @@ type FilerConf struct {
 	rules ptrie.Trie[*filer_pb.FilerConf_PathConf]
 }
 
-func ReadFilerConf(filerGrpcAddress pb.ServerAddress, grpcDialOption grpc.DialOption, masterClient *wdclient.MasterClient) (*FilerConf, error) {
-	return ReadFilerConfFromFilers([]pb.ServerAddress{filerGrpcAddress}, grpcDialOption, masterClient)
+func ReadFilerConf(filerGrpcAddress pb.ServerAddress, grpcDialOption grpc.DialOption, masterClient *wdclient.MasterClient, tokenSource ...security.FilerTokenSource) (*FilerConf, error) {
+	return ReadFilerConfFromFilers([]pb.ServerAddress{filerGrpcAddress}, grpcDialOption, masterClient, tokenSource...)
 }
 
-// ReadFilerConfFromFilers reads filer configuration with multi-filer failover support
-func ReadFilerConfFromFilers(filerGrpcAddresses []pb.ServerAddress, grpcDialOption grpc.DialOption, masterClient *wdclient.MasterClient) (*FilerConf, error) {
+// ReadFilerConfFromFilers reads filer configuration with multi-filer failover support.
+// An optional token source authenticates the logical client per RPC; nil keeps
+// the existing anonymous behavior for callers that do not hold a filer key.
+func ReadFilerConfFromFilers(filerGrpcAddresses []pb.ServerAddress, grpcDialOption grpc.DialOption, masterClient *wdclient.MasterClient, tokenSource ...security.FilerTokenSource) (*FilerConf, error) {
 	var data []byte
-	if err := pb.WithOneOfGrpcFilerClients(false, filerGrpcAddresses, grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+	var source security.FilerTokenSource
+	if len(tokenSource) > 0 {
+		source = tokenSource[0]
+	}
+	if err := pb.WithOneOfGrpcFilerClients(false, filerGrpcAddresses, grpcDialOption, source, func(client filer_pb.SeaweedFilerClient) error {
 		if masterClient != nil {
 			var buf bytes.Buffer
 			if err := ReadEntry(masterClient, client, DirectoryEtcSeaweedFS, FilerConfName, &buf); err != nil {
@@ -65,7 +73,7 @@ func ReadFilerConfFromFilers(filerGrpcAddresses []pb.ServerAddress, grpcDialOpti
 		data = content
 		return nil
 	}); err != nil && err != filer_pb.ErrNotFound {
-		return nil, fmt.Errorf("read %s/%s: %v", DirectoryEtcSeaweedFS, FilerConfName, err)
+		return nil, fmt.Errorf("read %s/%s: %w", DirectoryEtcSeaweedFS, FilerConfName, err)
 	}
 
 	fc := NewFilerConf()
@@ -177,6 +185,64 @@ func (fc *FilerConf) DeleteLocationConf(locationPrefix string) {
 		return true
 	})
 	fc.rules = rules
+}
+
+// ReadFilerConfFromClient reads filer.conf through filerClient, streaming it
+// from its chunks when it is not stored inline. A missing file is an empty conf.
+func ReadFilerConfFromClient(ctx context.Context, filerClient filer_pb.FilerClient, lookup wdclient.HasLookupFileIdFunction) (*FilerConf, error) {
+	fc := NewFilerConf()
+	confPath := util.NewFullPath(DirectoryEtcSeaweedFS, FilerConfName)
+	entry, _, _, err := filer_pb.GetEntry(ctx, filerClient, confPath)
+	if errors.Is(err, filer_pb.ErrNotFound) || err == nil && entry == nil {
+		return fc, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", confPath, err)
+	}
+	content := entry.Content
+	if len(content) == 0 && len(entry.GetChunks()) > 0 {
+		var buf bytes.Buffer
+		if err := StreamContent(lookup, &buf, entry.GetChunks(), 0, int64(FileSize(entry))); err != nil {
+			return nil, fmt.Errorf("read %s: %w", confPath, err)
+		}
+		content = buf.Bytes()
+	}
+	if len(content) > 0 {
+		if err := fc.LoadFromBytes(content); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", confPath, err)
+		}
+	}
+	return fc, nil
+}
+
+// WormEnforced reports whether a WORM rule still protects the entry at path
+// that became write-once at enforcedAtTsNs.
+func (fc *FilerConf) WormEnforced(path string, enforcedAtTsNs int64) bool {
+	if enforcedAtTsNs == 0 {
+		return false
+	}
+	rule := fc.MatchStorageRule(path)
+	if !rule.GetWorm() {
+		return false
+	}
+	if rule.WormRetentionTimeSeconds == 0 {
+		return true
+	}
+	return time.Since(time.Unix(0, enforcedAtTsNs)).Seconds() < float64(rule.WormRetentionTimeSeconds)
+}
+
+// IntersectsWorm reports whether a WORM rule covers dir or anything below it.
+func (fc *FilerConf) IntersectsWorm(dir string) bool {
+	prefix := strings.TrimRight(dir, "/") + "/"
+	if fc.MatchStorageRule(prefix).GetWorm() {
+		return true
+	}
+	for _, rule := range fc.ToProto().Locations {
+		if rule.GetWorm() && strings.HasPrefix(rule.LocationPrefix, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // emptyPathConf is a singleton for paths with no matching rules
@@ -308,7 +374,7 @@ func ClearBucketReadOnly(ctx context.Context, client filer_pb.SeaweedFilerClient
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("read %s/%s: %v", DirectoryEtcSeaweedFS, FilerConfName, err)
+		return false, fmt.Errorf("read %s/%s: %w", DirectoryEtcSeaweedFS, FilerConfName, err)
 	}
 	fc := NewFilerConf()
 	if err = fc.LoadFromBytes(data); err != nil {
@@ -338,6 +404,9 @@ type filerConfSnapshot struct {
 	entry *filer_pb.Entry // nil if filer.conf did not exist at read time
 }
 
+// A filer.conf held only in chunks reads as empty here. Callers only remove
+// rules, which an empty conf has none of, so they never save over it; a
+// caller that adds rules must refuse that case first.
 func readFilerConfSnapshot(ctx context.Context, client filer_pb.SeaweedFilerClient) (*filerConfSnapshot, error) {
 	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
 		Directory: DirectoryEtcSeaweedFS,
@@ -408,21 +477,12 @@ func saveFilerConfConditionally(ctx context.Context, client filer_pb.SeaweedFile
 			{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{fmt.Sprintf("%x", entry.Attributes.Md5)}},
 		}}
 	} else {
-		var unmodifiedSince int64
-		if entry.Attributes != nil {
-			unmodifiedSince = entry.Attributes.Mtime
-		} else {
-			entry.Attributes = &filer_pb.FuseAttributes{}
-		}
 		condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
-			{Kind: filer_pb.WriteCondition_IF_UNMODIFIED_SINCE, UnixTime: unmodifiedSince},
+			{Kind: filer_pb.WriteCondition_IF_UNMODIFIED_SINCE, UnixTime: entry.GetAttributes().GetMtime()},
 		}}
 	}
 
-	entry.Content = content
-	entry.Attributes.Mtime = time.Now().Unix()
-	entry.Attributes.FileSize = uint64(len(content))
-	entry.Attributes.Md5 = contentMd5
+	setInlineContent(entry, content, contentMd5)
 	err := filer_pb.UpdateEntry(ctx, client, &filer_pb.UpdateEntryRequest{
 		Directory: DirectoryEtcSeaweedFS,
 		Entry:     entry,

@@ -10,7 +10,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"golang.org/x/sync/semaphore"
 	"golang.org/x/sync/singleflight"
 )
@@ -182,15 +181,13 @@ func estimateEntriesBytes(entries []*filer_pb.LogEntry) int64 {
 }
 
 // loadLogFileEntries reads one log file chunk from volume servers and decodes
-// its records. fetchWholeChunk handles lookup, retries, cipher and gzip.
-func loadLogFileEntries(masterClient *wdclient.MasterClient, chunk *filer_pb.FileChunk) (entries []*filer_pb.LogEntry, cacheable bool, err error) {
+// its records. fetchWholeChunk handles lookup, retries, cipher and gzip, and a
+// failed read re-looks the chunk up after the locator forgets it.
+func loadLogFileEntries(locator LogChunkLocator, chunk *filer_pb.FileChunk) (entries []*filer_pb.LogEntry, cacheable bool, err error) {
 	bytesBuffer := bytesBufferPool.Get().(*bytes.Buffer)
 	bytesBuffer.Reset()
 	defer bytesBufferPool.Put(bytesBuffer)
-	lookupFileIdFn := func(ctx context.Context, fileId string) (targetUrls []string, err error) {
-		return masterClient.LookupFileId(ctx, fileId)
-	}
-	if fetchErr := fetchWholeChunk(context.Background(), bytesBuffer, lookupFileIdFn, chunk.GetFileIdString(), chunk.CipherKey, chunk.IsCompressed, masterClient, nil); fetchErr != nil {
+	if fetchErr := fetchWholeChunk(context.Background(), bytesBuffer, locator.GetLookupFileIdFunction(), chunk.GetFileIdString(), chunk.CipherKey, chunk.IsCompressed, locator, nil); fetchErr != nil {
 		return nil, false, fetchErr
 	}
 	return decodeLogRecords(bytesBuffer.Bytes())
@@ -229,4 +226,12 @@ func decodeLogRecords(data []byte) (entries []*filer_pb.LogEntry, cacheable bool
 		pos += 4 + size
 	}
 	return entries, true, nil
+}
+
+func (c *persistedLogCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ll.Init()
+	clear(c.index)
+	c.curBytes = 0
 }

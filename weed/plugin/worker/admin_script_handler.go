@@ -6,13 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/shell"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -25,12 +25,9 @@ const (
 	adminScriptDetectTickMinutes = 17
 )
 
-const defaultAdminScript = `fs.log.purge -daysAgo=7
-volume.deleteEmpty -quietFor=24h -apply
+const defaultAdminScript = `volume.deleteEmpty -quietFor=24h -apply
 volume.fix.replication -apply
 s3.clean.uploads -timeAgo=24h`
-
-var adminScriptTokenRegex = regexp.MustCompile(`'.*?'|".*?"|\S+`)
 
 func init() {
 	RegisterHandler(HandlerFactory{
@@ -225,7 +222,7 @@ func (h *AdminScriptHandler) Execute(ctx context.Context, request *plugin_pb.Exe
 		})
 	}
 
-	commandEnv, cancel, err := h.buildAdminScriptCommandEnv(ctx, request.ClusterContext)
+	commandEnv, cancel, err := NewShellCommandEnv(ctx, request.ClusterContext, h.grpcDialOption)
 	if err != nil {
 		return sender.SendCompleted(&plugin_pb.JobCompleted{
 			Success:      false,
@@ -320,7 +317,7 @@ func (h *AdminScriptHandler) Execute(ctx context.Context, request *plugin_pb.Exe
 			Stage:           "running",
 			Message:         fmt.Sprintf("executed %d/%d command(s)", executed, len(execCommands)),
 			Activities: []*plugin_pb.ActivityEvent{
-				BuildExecutorActivity("running", commandLine),
+				BuildExecutorActivity("running", cmd.Name),
 			},
 		}); sendErr != nil {
 			break
@@ -430,16 +427,12 @@ func parseAdminScriptCommands(script string) []adminScriptCommand {
 			if chunk == "" {
 				continue
 			}
-			parts := adminScriptTokenRegex.FindAllString(chunk, -1)
-			if len(parts) == 0 {
+			name, args, ok := shell.SplitScriptCommand(chunk)
+			if !ok {
 				continue
 			}
-			args := make([]string, 0, len(parts)-1)
-			for _, arg := range parts[1:] {
-				args = append(args, strings.Trim(arg, "\"'"))
-			}
 			commands = append(commands, adminScriptCommand{
-				Name: strings.TrimSpace(parts[0]),
+				Name: name,
 				Args: args,
 				Raw:  chunk,
 			})
@@ -526,11 +519,16 @@ func buildAdminScriptProposal(script, scriptName string, commandCount int) *plug
 	}
 }
 
-func (h *AdminScriptHandler) buildAdminScriptCommandEnv(
+// NewShellCommandEnv connects a shell command environment to the cluster in
+// clusterContext, for a job that runs shell code. It skips the shell lock: the
+// admin server runs these jobs one at a time under its cluster lock. cancel
+// disconnects it.
+func NewShellCommandEnv(
 	ctx context.Context,
 	clusterContext *plugin_pb.ClusterContext,
+	grpcDialOption grpc.DialOption,
 ) (*shell.CommandEnv, context.CancelFunc, error) {
-	options, err := h.buildAdminScriptShellOptions(clusterContext)
+	options, err := buildShellOptions(clusterContext, grpcDialOption)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -544,10 +542,10 @@ func (h *AdminScriptHandler) buildAdminScriptCommandEnv(
 	return commandEnv, cancel, nil
 }
 
-// buildAdminScriptShellOptions maps a cluster context onto shell.ShellOptions.
-// It is split out from buildAdminScriptCommandEnv so the address handling is
-// testable without standing up a master client.
-func (h *AdminScriptHandler) buildAdminScriptShellOptions(clusterContext *plugin_pb.ClusterContext) (shell.ShellOptions, error) {
+// buildShellOptions maps a cluster context onto shell.ShellOptions. It is
+// split out from NewShellCommandEnv so the address handling is testable
+// without standing up a master client.
+func buildShellOptions(clusterContext *plugin_pb.ClusterContext, grpcDialOption grpc.DialOption) (shell.ShellOptions, error) {
 	if clusterContext == nil {
 		return shell.ShellOptions{}, fmt.Errorf("cluster context is required")
 	}
@@ -560,10 +558,11 @@ func (h *AdminScriptHandler) buildAdminScriptShellOptions(clusterContext *plugin
 	filerGroup := ""
 	mastersValue := strings.Join(masters, ",")
 	options := shell.ShellOptions{
-		Masters:        &mastersValue,
-		GrpcDialOption: h.grpcDialOption,
-		FilerGroup:     &filerGroup,
-		Directory:      "/",
+		Masters:          &mastersValue,
+		GrpcDialOption:   grpcDialOption,
+		FilerGroup:       &filerGroup,
+		Directory:        "/",
+		FilerTokenSource: security.FilerAdminToken,
 	}
 
 	// FilerAddresses are pb.ServerAddress strings (host:httpPort.grpcPort).
@@ -573,7 +572,7 @@ func (h *AdminScriptHandler) buildAdminScriptShellOptions(clusterContext *plugin
 	if len(filers) > 0 {
 		options.FilerAddress = pb.ServerAddress(filers[0])
 	} else {
-		glog.V(1).Infof("admin script worker missing filer address; filer-dependent commands may fail")
+		glog.V(1).Infof("plugin worker shell environment has no filer address; filer-dependent commands may fail")
 	}
 
 	return options, nil

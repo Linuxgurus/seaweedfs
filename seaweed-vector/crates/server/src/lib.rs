@@ -11,6 +11,11 @@ pub mod metrics;
 pub mod observed;
 pub mod read_cache;
 pub mod service;
+#[cfg(test)]
+mod text_fields_tests;
+mod text_query;
+#[cfg(test)]
+mod text_query_tests;
 
 pub mod remote_pb {
     tonic::include_proto!("remote_pb");
@@ -22,6 +27,7 @@ pub mod master_pb {
     tonic::include_proto!("master_pb");
 }
 pub mod master_client;
+pub mod memory;
 pub mod security {
     pub use weed_lance_worker::security::*;
 }

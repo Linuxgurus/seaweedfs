@@ -2,12 +2,14 @@ package pb
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -153,7 +155,7 @@ func assertOrderedReplay(t *testing.T, files *testLogFiles) {
 	t.Helper()
 
 	var timestamps []int64
-	_, err := ReadLogFileRefs(files.refs, files.readerFn(), 0, 0,
+	_, err := ReadLogFileRefs(context.Background(), files.refs, files.readerFn(), 0, 0,
 		PathFilter{PathPrefix: "/"},
 		func(resp *filer_pb.SubscribeMetadataResponse) error {
 			timestamps = append(timestamps, resp.TsNs)
@@ -186,7 +188,7 @@ func TestReadLogFileRefsPathFilter(t *testing.T) {
 	total := files.totalEvents()
 
 	var allCount, filteredCount int64
-	_, err := ReadLogFileRefs(files.refs, files.readerFn(), 0, 0,
+	_, err := ReadLogFileRefs(context.Background(), files.refs, files.readerFn(), 0, 0,
 		PathFilter{PathPrefix: "/"},
 		func(resp *filer_pb.SubscribeMetadataResponse) error {
 			allCount++
@@ -196,7 +198,7 @@ func TestReadLogFileRefsPathFilter(t *testing.T) {
 		t.Fatalf("ReadLogFileRefs (all): %v", err)
 	}
 
-	_, err = ReadLogFileRefs(files.refs, files.readerFn(), 0, 0,
+	_, err = ReadLogFileRefs(context.Background(), files.refs, files.readerFn(), 0, 0,
 		PathFilter{PathPrefix: "/data/filer00/"},
 		func(resp *filer_pb.SubscribeMetadataResponse) error {
 			filteredCount++
@@ -262,7 +264,7 @@ func TestDirectReadVsServerSideThroughput(t *testing.T) {
 		var processed int64
 		start := time.Now()
 
-		_, err := ReadLogFileRefs(files.refs, files.readerFn(), 0, 0,
+		_, err := ReadLogFileRefs(context.Background(), files.refs, files.readerFn(), 0, 0,
 			PathFilter{PathPrefix: "/"},
 			func(resp *filer_pb.SubscribeMetadataResponse) error {
 				atomic.AddInt64(&processed, 1)
@@ -300,7 +302,7 @@ func TestReadLogFileRefsMultiFilerGenuineErrorAborts(t *testing.T) {
 	readerFn := failingReaderFn(files.readerFn(), failKey, fmt.Errorf("failed to locate %s", failKey))
 
 	var count int64
-	_, err := ReadLogFileRefs(files.refs, readerFn, 0, 0,
+	_, err := ReadLogFileRefs(context.Background(), files.refs, readerFn, 0, 0,
 		PathFilter{PathPrefix: "/"},
 		func(resp *filer_pb.SubscribeMetadataResponse) error {
 			atomic.AddInt64(&count, 1)
@@ -318,7 +320,7 @@ func TestReadLogFileRefsMultiFilerNotFoundSkips(t *testing.T) {
 	readerFn := failingReaderFn(files.readerFn(), skipKey, fmt.Errorf("volume not found: %s", skipKey))
 
 	var count int64
-	_, err := ReadLogFileRefs(files.refs, readerFn, 0, 0,
+	_, err := ReadLogFileRefs(context.Background(), files.refs, readerFn, 0, 0,
 		PathFilter{PathPrefix: "/"},
 		func(resp *filer_pb.SubscribeMetadataResponse) error {
 			atomic.AddInt64(&count, 1)
@@ -346,7 +348,7 @@ func TestReadLogFileRefsSingleFilerProcessErrorStops(t *testing.T) {
 
 	var count int
 	wantErr := fmt.Errorf("boom")
-	_, err := ReadLogFileRefs(files.refs, files.readerFn(), 0, 0,
+	_, err := ReadLogFileRefs(context.Background(), files.refs, files.readerFn(), 0, 0,
 		PathFilter{PathPrefix: "/"},
 		func(resp *filer_pb.SubscribeMetadataResponse) error {
 			count++
@@ -377,7 +379,7 @@ func TestReadLogFileRefsCorruptSizePrefix(t *testing.T) {
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
 
-	_, err := ReadLogFileRefs(refs, readerFn, 0, 0, PathFilter{PathPrefix: "/"},
+	_, err := ReadLogFileRefs(context.Background(), refs, readerFn, 0, 0, PathFilter{PathPrefix: "/"},
 		func(*filer_pb.SubscribeMetadataResponse) error { return nil }, nil)
 	if err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("expected size-cap error, got: %v", err)
@@ -413,7 +415,7 @@ func TestReadLogFileRefsAbortDoesNotJoinWedgedReader(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := ReadLogFileRefs(files.refs, readerFn, 0, 0, PathFilter{PathPrefix: "/"},
+		_, err := ReadLogFileRefs(context.Background(), files.refs, readerFn, 0, 0, PathFilter{PathPrefix: "/"},
 			func(*filer_pb.SubscribeMetadataResponse) error { return nil }, nil)
 		done <- err
 	}()
@@ -428,6 +430,83 @@ func TestReadLogFileRefsAbortDoesNotJoinWedgedReader(t *testing.T) {
 	}
 }
 
+// A cancelled ctx ends the replay before the next entry, even when the
+// callback cancelled it: a subscriber that stops or resubscribes must not
+// wait for the rest of the backlog first.
+func TestReadLogFileRefsStopsWhenCancelled(t *testing.T) {
+	files := newTestLogFiles(2, 3, 100, 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var count int
+	_, err := ReadLogFileRefs(ctx, files.refs, files.readerFn(), 0, 0,
+		PathFilter{PathPrefix: "/"},
+		func(*filer_pb.SubscribeMetadataResponse) error {
+			count++
+			if count == 5 {
+				cancel()
+			}
+			return nil
+		}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if count != 5 {
+		t.Fatalf("processed %d of %d events, cancelled at the 5th", count, files.totalEvents())
+	}
+}
+
+// The merge waits for a filer's next entry while its producer reads the next
+// chunk. A cancelled replay must not keep waiting for a read that never
+// completes; the producer exits on its own once its read does.
+func TestReadLogFileRefsCancelDoesNotWaitForWedgedReader(t *testing.T) {
+	files := newTestLogFiles(1, 2, 10, 0)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	wedgedKey := files.refs[1].Chunks[0].FileId // the second file never arrives
+	base := files.readerFn()
+	readerFn := func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
+		if chunks[0].FileId == wedgedKey {
+			return &blockingReader{release: release}, nil
+		}
+		return base(chunks)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	firstFileDone := make(chan struct{})
+	var count int
+	done := make(chan error, 1)
+	go func() {
+		_, err := ReadLogFileRefs(ctx, files.refs, readerFn, 0, 0, PathFilter{PathPrefix: "/"},
+			func(*filer_pb.SubscribeMetadataResponse) error {
+				if count++; count == 10 {
+					close(firstFileDone)
+				}
+				return nil
+			}, nil)
+		done <- err
+	}()
+
+	select {
+	case <-firstFileDone:
+	case err := <-done:
+		t.Fatalf("the replay ended before reaching the wedged file: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first file was not replayed")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a cancelled replay kept waiting for a wedged chunk read")
+	}
+}
+
 // TestReadLogFileRefsSingleFilerNotFoundSkips confirms a chunk-not-found on the
 // single-filer path skips just that file, not the whole replay.
 func TestReadLogFileRefsSingleFilerNotFoundSkips(t *testing.T) {
@@ -436,7 +515,7 @@ func TestReadLogFileRefsSingleFilerNotFoundSkips(t *testing.T) {
 	readerFn := failingReaderFn(files.readerFn(), skipKey, fmt.Errorf("volume not found: %s", skipKey))
 
 	var count int
-	_, err := ReadLogFileRefs(files.refs, readerFn, 0, 0,
+	_, err := ReadLogFileRefs(context.Background(), files.refs, readerFn, 0, 0,
 		PathFilter{PathPrefix: "/"},
 		func(resp *filer_pb.SubscribeMetadataResponse) error {
 			count++
@@ -450,6 +529,29 @@ func TestReadLogFileRefsSingleFilerNotFoundSkips(t *testing.T) {
 	}
 }
 
+// A lookup that got no answer says nothing about the volume, even when its
+// error reads "volume N not found": the file must fail the replay, not be
+// skipped. The mount's lookup fails like this inside the reader, on Read.
+func TestReadLogFileRefsUnansweredLookupAborts(t *testing.T) {
+	files := newTestLogFiles(1, 3, 10, 0)
+	failKey := files.refs[1].Chunks[0].FileId // second file
+	lookupErr := fmt.Errorf("volume 7 not found for fileId 7,01: provider lookup failed: %w: all filers down", ErrLookupUnanswered)
+	base := files.readerFn()
+	readerFn := func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
+		if chunks[0].FileId == failKey {
+			return io.NopCloser(iotest.ErrReader(lookupErr)), nil
+		}
+		return base(chunks)
+	}
+
+	_, err := ReadLogFileRefs(context.Background(), files.refs, readerFn, 0, 0,
+		PathFilter{PathPrefix: "/"},
+		func(*filer_pb.SubscribeMetadataResponse) error { return nil }, nil)
+	if !errors.Is(err, ErrLookupUnanswered) {
+		t.Fatalf("a log file whose volume lookup got no answer was skipped, err=%v", err)
+	}
+}
+
 // TestReadLogFileRefsProgressCheckpoints verifies the progress callback fires
 // for every settled entry — including entries the path filter skips — in
 // merge order, so a dropped replay can resume from the last checkpoint.
@@ -457,7 +559,7 @@ func TestReadLogFileRefsProgressCheckpoints(t *testing.T) {
 	files := newTestLogFiles(2, 2, 50, 0)
 
 	var checkpoints []int64
-	_, err := ReadLogFileRefs(files.refs, files.readerFn(), 0, 0,
+	_, err := ReadLogFileRefs(context.Background(), files.refs, files.readerFn(), 0, 0,
 		PathFilter{PathPrefix: "/data/filer00/"},
 		func(resp *filer_pb.SubscribeMetadataResponse) error { return nil },
 		func(tsNs int64) { checkpoints = append(checkpoints, tsNs) })
@@ -501,7 +603,7 @@ func TestReadLogFileRefsProgressWaitsOutTimestampTies(t *testing.T) {
 	var checkpoints []int64
 	count := 0
 	wantErr := fmt.Errorf("boom")
-	_, err := ReadLogFileRefs(refs, readerFn, 0, 0,
+	_, err := ReadLogFileRefs(context.Background(), refs, readerFn, 0, 0,
 		PathFilter{PathPrefix: "/"},
 		func(resp *filer_pb.SubscribeMetadataResponse) error {
 			count++
@@ -519,7 +621,7 @@ func TestReadLogFileRefsProgressWaitsOutTimestampTies(t *testing.T) {
 	}
 
 	checkpoints = nil
-	_, err = ReadLogFileRefs(refs, readerFn, 0, 0,
+	_, err = ReadLogFileRefs(context.Background(), refs, readerFn, 0, 0,
 		PathFilter{PathPrefix: "/"},
 		func(resp *filer_pb.SubscribeMetadataResponse) error { return nil },
 		func(tsNs int64) { checkpoints = append(checkpoints, tsNs) })
@@ -541,7 +643,7 @@ func TestReadLogFileRefsProgressStopsAtFailedEvent(t *testing.T) {
 	var lastCheckpoint int64
 	count := 0
 	wantErr := fmt.Errorf("boom")
-	_, err := ReadLogFileRefs(files.refs, files.readerFn(), 0, 0,
+	_, err := ReadLogFileRefs(context.Background(), files.refs, files.readerFn(), 0, 0,
 		PathFilter{PathPrefix: "/"},
 		func(resp *filer_pb.SubscribeMetadataResponse) error {
 			count++

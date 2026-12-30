@@ -2,8 +2,12 @@ package cluster
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,8 +15,12 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // The gateway must resolve a lock key to the same primary the filers do,
@@ -320,7 +328,167 @@ type grantingLockFiler struct {
 }
 
 func (s *grantingLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	return &filer_pb.LockResponse{RenewToken: "tok", LockOwner: req.Owner}, nil
+}
+
+type rotatingAuthLockFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	keys           []security.SigningKey
+	authorizations chan int
+}
+
+type identityLockFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	seen chan bool
+}
+
+func (s *identityLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	values := md.Get("authorization")
+	valid := len(values) == 1 && values[0] == "Bearer caller-identity"
+	s.seen <- valid
+	if !valid {
+		return nil, status.Error(codes.Unauthenticated, "missing caller identity")
+	}
 	return &filer_pb.LockResponse{RenewToken: "tok"}, nil
+}
+
+func (s *rotatingAuthLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	values := md.Get("authorization")
+	authenticatedBy := -1
+	if len(values) == 1 && strings.HasPrefix(values[0], security.BearerPrefix) {
+		for i, key := range s.keys {
+			if security.IsFilerAdminToken(key, security.EncodedJwt(strings.TrimPrefix(values[0], security.BearerPrefix))) {
+				authenticatedBy = i
+				break
+			}
+		}
+	}
+
+	s.authorizations <- authenticatedBy
+	if authenticatedBy < 0 {
+		return nil, status.Error(codes.Unauthenticated, "missing or invalid filer authorization")
+	}
+	return &filer_pb.LockResponse{RenewToken: "tok"}, nil
+}
+
+func lockTestSigningKey(t *testing.T) security.SigningKey {
+	t.Helper()
+	bytes := make([]byte, 32)
+	if _, err := rand.Read(bytes); err != nil {
+		t.Fatal(err)
+	}
+	return security.SigningKey(hex.EncodeToString(bytes))
+}
+
+func TestLockClientResolvesFilerTokenForEachAttempt(t *testing.T) {
+	keys := []security.SigningKey{lockTestSigningKey(t), lockTestSigningKey(t)}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	filer := &rotatingAuthLockFiler{keys: keys, authorizations: make(chan int, 2)}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
+	go grpcServer.Serve(listener)
+	defer grpcServer.Stop()
+
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatalf("split host port: %v", err)
+	}
+	lc := NewLockClient(grpc.WithTransportCredentials(insecure.NewCredentials()), pb.ServerAddress(fmt.Sprintf("%s:0.%s", host, port)))
+	var tokenNumber uint64
+	lc.TokenSource = func(context.Context) (security.EncodedJwt, error) {
+		n := atomic.AddUint64(&tokenNumber, 1)
+		return security.GenJwtForFilerAdmin(keys[(n-1)%uint64(len(keys))], 60), nil
+	}
+
+	lock := lc.NewShortLivedLock("test-key", "test-owner")
+	if lock == nil {
+		t.Fatal("expected the lock to be acquired")
+	}
+	if err := lock.AttemptToLock(time.Second); err != nil {
+		t.Fatalf("renew lock: %v", err)
+	}
+
+	first := <-filer.authorizations
+	second := <-filer.authorizations
+	if first < 0 || second < 0 {
+		t.Fatal("expected authorization on both attempts")
+	}
+	if first == second {
+		t.Fatal("expected a freshly resolved token on renewal")
+	}
+}
+
+func TestLockClientTokenSourceErrorDoesNotDispatch(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	filer := &rotatingAuthLockFiler{authorizations: make(chan int, 1)}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
+	go grpcServer.Serve(listener)
+	defer grpcServer.Stop()
+
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatalf("split host port: %v", err)
+	}
+	lc := NewLockClient(grpc.WithTransportCredentials(insecure.NewCredentials()), pb.ServerAddress(fmt.Sprintf("%s:0.%s", host, port)))
+	lc.TokenSource = func(context.Context) (security.EncodedJwt, error) {
+		return "", fmt.Errorf("token source unavailable")
+	}
+	lock := &LiveLock{
+		key:            "test-key",
+		hostFiler:      lc.seedFiler,
+		grpcDialOption: lc.grpcDialOption,
+		lc:             lc,
+	}
+	if _, _, err := lock.doLock(time.Second, time.Second, 0); err == nil {
+		t.Fatal("expected token-source error")
+	}
+	select {
+	case <-filer.authorizations:
+		t.Fatal("token-source error dispatched a filer RPC")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestLockClientNilTokenSourcePreservesRequestContext(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	filer := &identityLockFiler{seen: make(chan bool, 1)}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
+	go grpcServer.Serve(listener)
+	defer grpcServer.Stop()
+
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatalf("split host port: %v", err)
+	}
+	lc := NewLockClient(grpc.WithTransportCredentials(insecure.NewCredentials()), pb.ServerAddress(fmt.Sprintf("%s:0.%s", host, port)))
+	lc.RequestContext = func(ctx context.Context) context.Context {
+		return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer caller-identity")
+	}
+	lock := lc.NewShortLivedLock("test-key", "test-owner")
+	if lock == nil {
+		t.Fatal("expected the existing caller identity to acquire the lock")
+	}
+	select {
+	case valid := <-filer.seen:
+		if !valid {
+			t.Fatal("existing caller identity was not preserved")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("filer did not receive the request")
+	}
 }
 
 // A ring member that accepts connections but never answers must not swallow
@@ -528,7 +696,7 @@ func TestDoLockKeepsRenewTokenOnError(t *testing.T) {
 		grpcDialOption: dialOption,
 		lc:             lc,
 	}
-	if _, _, err := lock.doLock(time.Second, 50*time.Millisecond); err == nil {
+	if _, _, err := lock.doLock(time.Second, 50*time.Millisecond, 0); err == nil {
 		t.Fatal("expected the attempt to fail against a dead member")
 	}
 	if lock.renewToken != "tok" {
@@ -547,7 +715,7 @@ func TestDoLockClearsRenewTokenOnRejection(t *testing.T) {
 		grpcDialOption: lc.grpcDialOption,
 		lc:             lc,
 	}
-	errorMessage, _, err := lock.doLock(time.Second, time.Second)
+	errorMessage, _, err := lock.doLock(time.Second, time.Second, 0)
 	if err != nil || errorMessage == "" {
 		t.Fatalf("expected a contended attempt to report an error message, got errorMessage=%q err=%v", errorMessage, err)
 	}
@@ -583,7 +751,7 @@ func TestDoLockKeepsRenewTokenOnCleanRedirect(t *testing.T) {
 		grpcDialOption: dialOption,
 		lc:             lc,
 	}
-	errorMessage, _, err := lock.doLock(time.Second, time.Second)
+	errorMessage, _, err := lock.doLock(time.Second, time.Second, 0)
 	if err != nil || errorMessage != "" {
 		t.Fatalf("expected a clean redirect, got errorMessage=%q err=%v", errorMessage, err)
 	}
@@ -650,5 +818,331 @@ func TestLiveLockIsLockedOnlyWithinLease(t *testing.T) {
 	atomic.StoreInt64(&lock.expireAtNs, time.Now().Add(-time.Millisecond).UnixNano())
 	if lock.IsLocked() {
 		t.Fatal("a lock whose lease ran out must not read as locked")
+	}
+}
+
+// Other goroutines read the owner while renewals rewrite it.
+func TestLiveLockOwnerReadDuringRenewal(t *testing.T) {
+	lock := newGrantingLockClient(t).NewShortLivedLock("test-key", "test-owner")
+	if lock == nil {
+		t.Fatal("lock not granted")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			lock.AttemptToLock(5 * time.Second)
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			if got := lock.LockOwner(); got != "test-owner" {
+				t.Fatalf("owner = %q, want test-owner", got)
+			}
+			return
+		default:
+			_ = lock.LockOwner()
+		}
+	}
+}
+
+// A holder reads the token for its lock-checked writes while the renewal
+// goroutine rotates it.
+func TestLiveLockTokenReadDuringRenewal(t *testing.T) {
+	lock := newGrantingLockClient(t).NewShortLivedLock("test-key", "test-owner")
+	if lock == nil {
+		t.Fatal("lock not granted")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			lock.AttemptToLock(5 * time.Second)
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			if got := lock.Token(); got != "tok" {
+				t.Fatalf("token = %q, want tok", got)
+			}
+			return
+		default:
+			_ = lock.Token()
+		}
+	}
+}
+
+type countingLockFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	locks, unlocks atomic.Int32
+}
+
+func (s *countingLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	s.locks.Add(1)
+	return &filer_pb.LockResponse{RenewToken: fmt.Sprintf("tok-%d", s.locks.Load()), LockOwner: req.Owner, LockHostMovedTo: "127.0.0.1:1.1"}, nil
+}
+
+func (s *countingLockFiler) DistributedUnlock(ctx context.Context, req *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+	s.unlocks.Add(1)
+	return &filer_pb.UnlockResponse{}, nil
+}
+
+// A lock taken through a filer client acquires, renews and releases through
+// that client, even when the filer names another primary: it forwards.
+func TestLockClientViaFilerClient(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	server := &countingLockFiler{}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, server)
+	go grpcServer.Serve(listener)
+	t.Cleanup(grpcServer.Stop)
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	lock, err := NewLockClientVia(filer_pb.NewSeaweedFilerClient(conn)).NewBlockingLongLivedLockWithin("test-key", "test-owner", 2*time.Second, time.Second)
+	if err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+	if lock.Key() != "test-key" || lock.Token() != "tok-1" {
+		t.Fatalf("key %q token %q", lock.Key(), lock.Token())
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if err := lock.Stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if server.locks.Load() < 2 || server.unlocks.Load() != 1 {
+		t.Fatalf("locks %d unlocks %d, want a renewal and one release", server.locks.Load(), server.unlocks.Load())
+	}
+}
+
+type ownedLockFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+}
+
+func (ownedLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	return &filer_pb.LockResponse{Error: "lock already owned by other"}, nil
+}
+
+// A blocking acquisition stops waiting for another owner when its context
+// ends.
+func TestBlockingLockStopsWithItsContext(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, ownedLockFiler{})
+	go grpcServer.Serve(listener)
+	t.Cleanup(grpcServer.Stop)
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	lock, err := NewLockClientVia(filer_pb.NewSeaweedFilerClient(conn)).NewBlockingLongLivedLockContext(ctx, "test-key", "test-owner", 0, 0)
+	if lock != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lock %v err %v, want the context's error", lock, err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("returned %s after the context ended", elapsed)
+	}
+}
+
+// The pause after another owner answers starts at ContendedPause and doubles
+// to lockRetryPause, each less a random part of up to half of it.
+func TestContendedBackoffSchedule(t *testing.T) {
+	first := 20 * time.Millisecond
+	for n := 0; n < 40; n++ {
+		ceiling := lockRetryPause
+		if n < 6 {
+			ceiling = first << n
+		}
+		varied := false
+		previous := time.Duration(-1)
+		for i := 0; i < 50; i++ {
+			d := contendedBackoff(first, n)
+			if d <= ceiling/2 || d > ceiling {
+				t.Fatalf("pause %d is %s, want in (%s, %s]", n, d, ceiling/2, ceiling)
+			}
+			varied = varied || previous >= 0 && d != previous
+			previous = d
+		}
+		if !varied {
+			t.Fatalf("pause %d is always %s, want jitter", n, previous)
+		}
+	}
+}
+
+// handoffLockFiler says another owner holds the lock for its first busy
+// attempts, then grants it.
+type handoffLockFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	busy  int32
+	locks atomic.Int32
+}
+
+func (s *handoffLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	if s.locks.Add(1) <= s.busy {
+		return &filer_pb.LockResponse{Error: "lock already owned by other"}, nil
+	}
+	return &filer_pb.LockResponse{RenewToken: "tok", LockOwner: req.Owner}, nil
+}
+
+func (s *handoffLockFiler) DistributedUnlock(ctx context.Context, req *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+	return &filer_pb.UnlockResponse{}, nil
+}
+
+func takeHandedOffLock(t *testing.T, busy int32, contendedPause time.Duration) time.Duration {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	server := &handoffLockFiler{busy: busy}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, server)
+	go grpcServer.Serve(listener)
+	t.Cleanup(grpcServer.Stop)
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	lc := NewLockClientVia(filer_pb.NewSeaweedFilerClient(conn))
+	lc.ContendedPause = contendedPause
+	started := time.Now()
+	lock, err := lc.NewBlockingLongLivedLockContext(context.Background(), "test-key", "test-owner", 0, 0)
+	if err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+	elapsed := time.Since(started)
+	lock.Stop()
+	if got := server.locks.Load(); got != busy+1 {
+		t.Fatalf("%d attempts, want %d", got, busy+1)
+	}
+	return elapsed
+}
+
+// Without ContendedPause a lock held by another owner is retried every
+// second, as before.
+func TestContendedLockKeepsFixedPauseByDefault(t *testing.T) {
+	if elapsed := takeHandedOffLock(t, 2, 0); elapsed < 2*lockRetryPause {
+		t.Fatalf("took the lock after %s, want at least %s", elapsed, 2*lockRetryPause)
+	}
+}
+
+// With ContendedPause the lock is picked up soon after its owner lets go.
+func TestContendedLockBacksOffFromContendedPause(t *testing.T) {
+	// pauses of at most 10+20+40+80+160 ms
+	if elapsed := takeHandedOffLock(t, 5, 10*time.Millisecond); elapsed > lockRetryPause {
+		t.Fatalf("took the lock after %s, want under %s", elapsed, lockRetryPause)
+	}
+}
+
+// dlmLockFiler serves locks from a DistributedLockManager, as a filer does.
+type dlmLockFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	dlm *lock_manager.DistributedLockManager
+}
+
+func (s *dlmLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	resp := &filer_pb.LockResponse{}
+	var err error
+	resp.LockOwner, resp.RenewToken, resp.Generation, _, err = s.dlm.LockWaiting(ctx, req.Name,
+		time.Duration(req.SecondsToLock)*time.Second, req.RenewToken, req.Owner, time.Duration(req.WaitMs)*time.Millisecond)
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	return resp, nil
+}
+
+func (s *dlmLockFiler) DistributedUnlock(ctx context.Context, req *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+	resp := &filer_pb.UnlockResponse{}
+	if _, err := s.dlm.Unlock(req.Name, req.RenewToken); err != nil {
+		resp.Error = err.Error()
+	}
+	return resp, nil
+}
+
+// takeLockFromBusyHolder has a holder take the lock for 20ms at a time,
+// asking again as soon as it lets go, and returns how long another client
+// waits for it.
+func takeLockFromBusyHolder(t *testing.T, releaseWait time.Duration) time.Duration {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	dlm := lock_manager.NewDistributedLockManager("filer1:8888")
+	dlm.LockRing.SetSnapshot([]pb.ServerAddress{"filer1:8888"}, 0)
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, &dlmLockFiler{dlm: dlm})
+	go grpcServer.Serve(listener)
+	t.Cleanup(grpcServer.Stop)
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	newClient := func() *LockClient {
+		lc := NewLockClientVia(filer_pb.NewSeaweedFilerClient(conn))
+		lc.ContendedPause = 20 * time.Millisecond
+		lc.ReleaseWait = releaseWait
+		return lc
+	}
+
+	ctx, stopHolder := context.WithCancel(context.Background())
+	holderDone := make(chan struct{})
+	holding := make(chan struct{}, 1)
+	go func() {
+		defer close(holderDone)
+		lc := newClient()
+		for ctx.Err() == nil {
+			lock, err := lc.NewBlockingLongLivedLockContext(ctx, "test-key", "holder", 0, 0)
+			if err != nil {
+				return
+			}
+			select {
+			case holding <- struct{}{}:
+			default:
+			}
+			time.Sleep(20 * time.Millisecond)
+			lock.Stop()
+		}
+	}()
+	defer func() { stopHolder(); <-holderDone }()
+	<-holding
+
+	started := time.Now()
+	lock, err := newClient().NewBlockingLongLivedLockContext(context.Background(), "test-key", "waiter", 0, 10*time.Second)
+	waited := time.Since(started)
+	if err != nil {
+		return waited
+	}
+	lock.Stop()
+	return waited
+}
+
+// A client waiting for a lock whose holder keeps coming back for it takes it
+// at a release when the server holds its attempts for one, instead of only
+// when a poll lands between two holds.
+func TestBlockingLockTakenFromBusyHolder(t *testing.T) {
+	for i := 0; i < 3; i++ {
+		if waited := takeLockFromBusyHolder(t, time.Second); waited > 500*time.Millisecond {
+			t.Fatalf("took the lock after %s, want at the holder's next release", waited)
+		}
 	}
 }

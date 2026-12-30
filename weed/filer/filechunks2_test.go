@@ -48,6 +48,90 @@ func TestDoMinusChunks(t *testing.T) {
 	assert.Equalf(t, firstNewEntry, emptiedChunksInA, "empty")
 }
 
+// In two-way sync a file can hold chunks written on both sides. A chunk
+// deleted on the other side that has no SourceFileId must not take the
+// chunks written here, which have none either, with it.
+func TestDoMinusChunksBySourceFileIdKeepsNativeChunks(t *testing.T) {
+	existing := []*filer_pb.FileChunk{
+		{FileId: "7,0c1", SourceFileId: "5,0b1"},
+		{FileId: "7,0c2"},
+	}
+	deleted := []*filer_pb.FileChunk{{FileId: "5,0b1"}}
+	kept := DoMinusChunksBySourceFileId(existing, deleted)
+	if len(kept) != 1 || kept[0].FileId != "7,0c2" {
+		t.Fatalf("kept %v, want only the chunk written here", kept)
+	}
+}
+
+// Events carry chunk ids in their serialized form, the source id in SourceFid.
+func TestDoMinusChunksBySourceFileIdMatchesSerializedSourceFid(t *testing.T) {
+	existing := []*filer_pb.FileChunk{{FileId: "5,01637037d6"}, {FileId: "5,03637037d6"}}
+	deleted := []*filer_pb.FileChunk{{FileId: "7,02637037d6", SourceFileId: "5,01637037d6"}}
+	filer_pb.BeforeEntrySerialization(deleted)
+	if deleted[0].SourceFid == nil {
+		t.Fatal("the deleted chunk must name its source in SourceFid")
+	}
+	kept := DoMinusChunksBySourceFileId(existing, deleted)
+	if len(kept) != 1 || kept[0].FileId != "5,03637037d6" {
+		t.Fatalf("kept %v, want only the chunk the deleted copy does not name", kept)
+	}
+}
+
+func TestDoMinusChunksByNeedle(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		old         *filer_pb.FileChunk
+		new         *filer_pb.FileChunk
+		wantGarbage bool
+	}{
+		{
+			name: "suffix to structured",
+			old:  &filer_pb.FileChunk{FileId: "3,0c00000003_1"},
+			new:  &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: 13, Cookie: 3}},
+		},
+		{
+			name: "structured to suffix",
+			old:  &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: 13, Cookie: 3}},
+			new:  &filer_pb.FileChunk{FileId: "3,0c00000003_1"},
+		},
+		{
+			name:        "different needle",
+			old:         &filer_pb.FileChunk{FileId: "3,0c00000003_1"},
+			new:         &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: 14, Cookie: 3}},
+			wantGarbage: true,
+		},
+		{
+			name:        "different volume",
+			old:         &filer_pb.FileChunk{FileId: "3,0c00000003_1"},
+			new:         &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 4, FileKey: 13, Cookie: 3}},
+			wantGarbage: true,
+		},
+		{
+			name:        "different cookie",
+			old:         &filer_pb.FileChunk{FileId: "3,0c00000003_1"},
+			new:         &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: 13, Cookie: 4}},
+			wantGarbage: true,
+		},
+		{
+			name:        "distinct malformed IDs",
+			old:         &filer_pb.FileChunk{FileId: "not-a-fid"},
+			new:         &filer_pb.FileChunk{FileId: "another-not-a-fid"},
+			wantGarbage: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DoMinusChunks([]*filer_pb.FileChunk{tc.old}, []*filer_pb.FileChunk{tc.new})
+			if tc.wantGarbage {
+				if assert.Len(t, got, 1) {
+					assert.Equal(t, tc.old.GetFileIdString(), got[0].GetFileIdString())
+				}
+				return
+			}
+			assert.Empty(t, got)
+		})
+	}
+}
+
 func TestCompactFileChunksRealCase(t *testing.T) {
 
 	chunks := []*filer_pb.FileChunk{

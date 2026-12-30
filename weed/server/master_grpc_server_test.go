@@ -7,6 +7,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -145,7 +146,7 @@ func TestInitialLockRingUpdateSkipsNonFilers(t *testing.T) {
 	ms.LockRingManager.AddServer("group-a", "filer1:8888")
 	ms.LockRingManager.FlushPending("group-a")
 
-	assert.Nil(t, ms.initialLockRingUpdate(cluster.BrokerType, "group-a"))
+	assert.Nil(t, ms.initialLockRingUpdate(cluster.VectorType, "group-a"))
 }
 
 func TestInitialLockRingUpdateReachesLockClients(t *testing.T) {
@@ -156,7 +157,7 @@ func TestInitialLockRingUpdateReachesLockClients(t *testing.T) {
 	ms.LockRingManager.AddServer("group-a", "filer1:8888")
 	ms.LockRingManager.FlushPending("group-a")
 
-	for _, clientType := range []string{cluster.S3Type, cluster.MountType} {
+	for _, clientType := range []string{cluster.S3Type, cluster.MountType, cluster.BrokerType} {
 		resp := ms.initialLockRingUpdate(clientType, "group-a")
 		require.NotNil(t, resp, clientType)
 		assert.Equal(t, []string{"filer1:8888"}, resp.LockRingUpdate.Servers, clientType)
@@ -211,6 +212,8 @@ func TestReconnectedClientSurvivesOldHandlerCleanup(t *testing.T) {
 func TestBroadcastVolumeLocationsToClients(t *testing.T) {
 	clientChan := make(chan *master_pb.KeepConnectedResponse, 2)
 	ms := &MasterServer{
+		// read for collection fences
+		Topo: topology.NewTopology("test", nil, 32*1024, 5, false),
 		clientChans: map[string]chan *master_pb.KeepConnectedResponse{
 			"default.filer@127.0.0.1:8888": clientChan,
 		},
