@@ -2,13 +2,10 @@ package storage
 
 import (
 	"path/filepath"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -19,32 +16,17 @@ import (
 // copy), and a prober would report that removed directory as a dead disk on
 // every tick, forever.
 func TestNewScratchDiskLocationStartsNoProber(t *testing.T) {
-	original := newDiskStatus
-	defer func() { newDiskStatus = original }()
-
-	var probes atomic.Int32
-	newDiskStatus = func(path string, _ stats.DiskIOProbeConfig) *volume_server_pb.DiskStatus {
-		probes.Add(1)
-		return &volume_server_pb.DiskStatus{Dir: path}
-	}
-
 	dir := t.TempDir()
 	loc := NewScratchDiskLocation(dir, dir, types.HardDriveType)
 	require.NotNil(t, loc)
+	require.Nil(t, loc.newDiskStatus, "scratch location must not carry a disk prober")
 
-	// A prober probes once immediately, so any leak shows up right away and the
-	// 60s tick never comes into it.
-	time.Sleep(50 * time.Millisecond)
-	require.Never(t, func() bool { return probes.Load() != 0 }, 150*time.Millisecond, 25*time.Millisecond,
-		"scratch location started a disk prober")
-
-	// The seam is live: the volume server's own constructor does probe.
+	// The seam is live: the volume server's own constructor installs a prober.
 	serverDir := t.TempDir()
 	server := NewDiskLocation(serverDir, 1, util.MinFreeSpace{}, serverDir, types.HardDriveType, nil, stats.DiskIOProbeConfig{})
 	defer server.Close()
 	defer cleanupDiskProbeGauges(serverDir)
-	require.Eventually(t, func() bool { return probes.Load() > 0 }, time.Second, 10*time.Millisecond,
-		"NewDiskLocation did not probe; the newDiskStatus seam is not counting")
+	require.NotNil(t, server.newDiskStatus, "NewDiskLocation did not install a disk prober")
 }
 
 // The scratch location carries no directory UUID and writes no vol_dir.uuid:
