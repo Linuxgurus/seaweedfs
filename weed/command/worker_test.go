@@ -17,14 +17,20 @@ func TestWorkerDefaultJobTypes(t *testing.T) {
 	}
 	want := []string{
 		"admin_script",
+		"dir_usage",
 		"ec_balance",
 		"ec_bitrot_scan",
 		"ec_vacuum",
 		"erasure_coding",
+		"filer_ttl",
 		"iceberg_maintenance",
+		"meta_log_purge",
+		"mq_topic_table",
 		"s3_lifecycle",
+		"s3tables_row_ingest",
 		"vacuum",
 		"volume_balance",
+		"volume_tier_move",
 	}
 	got := make([]string, 0, len(handlers))
 	for _, h := range handlers {

@@ -29,6 +29,10 @@ type ClusterTopology struct {
 	// TierStats breaks volumes and EC shards down by storage tier: local
 	// disk types plus one entry per remote storage holding tiered volumes.
 	TierStats []TierStats `json:"tier_stats"`
+	// UnderReplicatedVolumes and MisplacedVolumes count the volumes
+	// volume.fix.replication would repair.
+	UnderReplicatedVolumes int `json:"under_replicated_volumes"`
+	MisplacedVolumes       int `json:"misplaced_volumes"`
 }
 
 type MasterNode struct {
@@ -517,6 +521,9 @@ type ClusterVolumeServersData struct {
 	TotalVolumes       int            `json:"total_volumes"`
 	TotalCapacity      int64          `json:"total_capacity"`
 	LastUpdated        time.Time      `json:"last_updated"`
+	// DefaultPlacementServers sit in DefaultDataCenter or DefaultRack while
+	// other servers name theirs.
+	DefaultPlacementServers []VolumeServer `json:"default_placement_servers,omitempty"`
 }
 
 // Type aliases for maintenance package types to support existing code
@@ -658,6 +665,7 @@ type ServiceAccountsData struct {
 	TotalAccounts   int              `json:"total_accounts"`
 	ActiveAccounts  int              `json:"active_accounts"`
 	AvailableUsers  []string         `json:"available_users"` // For parent user dropdown
+	S3Endpoint      string           `json:"s3_endpoint,omitempty"`
 	LastUpdated     time.Time        `json:"last_updated"`
 }
 

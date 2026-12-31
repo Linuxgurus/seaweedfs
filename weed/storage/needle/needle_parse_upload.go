@@ -6,7 +6,9 @@ import (
 	"crypto/md5"
 	"encoding/base64"
 	"fmt"
+	"hash/crc32"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"path"
@@ -27,8 +29,8 @@ import (
 const maxEagerPreGrow = 4 * 1024 * 1024
 
 // eagerPreGrow ensures bytesBuffer has at least min(contentLength, sizeLimit,
-// maxEagerPreGrow) bytes of capacity, so the bytes.Buffer.ReadFrom pumps
-// inside parseUpload below skip the first round(s) of geometric grow on the
+// maxEagerPreGrow) bytes of capacity, so the reads inside parseUpload below
+// skip the first round(s) of geometric grow on the
 // common upload sizes — see #6541. The cap policy is the load-bearing piece
 // here; it's extracted so unit tests can exercise the policy directly
 // without spinning a real http upload.
@@ -41,6 +43,29 @@ func eagerPreGrow(bytesBuffer *bytes.Buffer, contentLength, sizeLimit int64) {
 		grow = maxEagerPreGrow
 	}
 	bytesBuffer.Grow(int(grow))
+}
+
+// readUploadBody reads an upload's data into bytesBuffer: at most sizeLimit+1
+// bytes, so a caller sees a body over the limit, in a buffer that grows to
+// the request's Content-Length but not past it. The volume server charges a
+// write its Content-Length against the upload limit; bytes.Buffer.ReadFrom
+// grew a buffer the body filled exactly to twice its size, so each write held
+// about twice what it was charged.
+func readUploadBody(bytesBuffer *bytes.Buffer, body io.Reader, sizeLimit, contentLength int64) (int64, error) {
+	return readUploadBodyUpTo(bytesBuffer, body, sizeLimit, contentLength, math.MaxInt)
+}
+
+// readUploadBodyUpTo is readUploadBody for a buffer that holds at most
+// maxBuffer bytes. When sizeLimit+1 is more than that, as for a limit of 2 GiB
+// or more on a 32-bit build, a body that fills the buffer is reported as
+// sizeLimit+1 bytes, over the limit, rather than taken whole when it was cut.
+func readUploadBodyUpTo(bytesBuffer *bytes.Buffer, body io.Reader, sizeLimit, contentLength, maxBuffer int64) (int64, error) {
+	limit := min(sizeLimit+1, maxBuffer)
+	n, err := util.ReadUpTo(bytesBuffer, body, int(limit), int(min(contentLength, maxBuffer)))
+	if n == limit && limit <= sizeLimit {
+		n = sizeLimit + 1
+	}
+	return n, err
 }
 
 type ParsedUpload struct {
@@ -82,6 +107,8 @@ func ParseUpload(r *http.Request, sizeLimit int64, bytesBuffer *bytes.Buffer) (p
 
 	pu.OriginalDataSize = len(pu.Data)
 	pu.UncompressedData = pu.Data
+	expectedCrc32c := r.Header.Get(ContentCrc32cHeader)
+	var streamedCrc32c *CRC
 	// println("received data", len(pu.Data), "isGzipped", pu.IsGzipped, "mime", pu.MimeType, "name", pu.FileName)
 	if pu.IsGzipped {
 		// MD5 check needs the uncompressed bytes; otherwise just count
@@ -92,8 +119,12 @@ func ParseUpload(r *http.Request, sizeLimit int64, bytesBuffer *bytes.Buffer) (p
 				pu.OriginalDataSize = len(unzipped)
 				pu.UncompressedData = unzipped
 			}
-		} else if n, err := util.GunzipStream(io.Discard, bytes.NewReader(pu.Data)); err == nil {
-			pu.OriginalDataSize = int(n)
+		} else {
+			n, crc, err := gunzipCount(pu.Data, expectedCrc32c != "")
+			if err == nil {
+				pu.OriginalDataSize = int(n)
+				streamedCrc32c = crc
+			}
 		}
 	} else if r.FormValue("type") != "replicate" {
 		// replica writes must keep the source needle's compression state, not re-derive it
@@ -136,6 +167,32 @@ func ParseUpload(r *http.Request, sizeLimit int64, bytesBuffer *bytes.Buffer) (p
 		}
 	}
 
+	if expectedCrc32c != "" {
+		var actual CRC
+		if streamedCrc32c != nil {
+			actual = *streamedCrc32c
+		} else {
+			actual = NewCRC(pu.UncompressedData)
+		}
+		e = checkContentCrc32c(expectedCrc32c, actual, pu.OriginalDataSize)
+	}
+
+	return
+}
+
+// gunzipCount counts the uncompressed bytes of a gzipped upload without
+// holding them, and checksums them on the way when withCrc is set, so a
+// ContentCrc32cHeader check costs no allocation (see #6541).
+func gunzipCount(data []byte, withCrc bool) (n int64, crc *CRC, err error) {
+	if !withCrc {
+		n, err = util.GunzipStream(io.Discard, bytes.NewReader(data))
+		return
+	}
+	h := crc32.New(table)
+	if n, err = util.GunzipStream(h, bytes.NewReader(data)); err == nil {
+		sum := CRC(h.Sum32())
+		crc = &sum
+	}
 	return
 }
 
@@ -189,7 +246,7 @@ func parseUpload(r *http.Request, sizeLimit int64, pu *ParsedUpload) (e error) {
 			pu.FileName = util.CleanWindowsPathBase(pu.FileName)
 		}
 
-		dataSize, e = pu.bytesBuffer.ReadFrom(io.LimitReader(part, sizeLimit+1))
+		dataSize, e = readUploadBody(pu.bytesBuffer, part, sizeLimit, r.ContentLength)
 		if e != nil {
 			glog.V(0).Infoln("Reading Content [ERROR]", e)
 			return
@@ -218,8 +275,7 @@ func parseUpload(r *http.Request, sizeLimit int64, pu *ParsedUpload) (e error) {
 
 			// found the first <file type> multi-part has filename
 			if pu.FileName == "" && fName != "" {
-				pu.bytesBuffer.Reset()
-				dataSize2, fe2 := pu.bytesBuffer.ReadFrom(io.LimitReader(part2, sizeLimit+1))
+				dataSize2, fe2 := readUploadBody(pu.bytesBuffer, part2, sizeLimit, r.ContentLength)
 				if fe2 != nil {
 					glog.V(0).Infoln("Reading Content [ERROR]", fe2)
 					e = fe2
@@ -283,7 +339,7 @@ func parseUpload(r *http.Request, sizeLimit int64, pu *ParsedUpload) (e error) {
 			pu.FileName = path.Base(r.URL.Path)
 		}
 
-		dataSize, e = pu.bytesBuffer.ReadFrom(io.LimitReader(r.Body, sizeLimit+1))
+		dataSize, e = readUploadBody(pu.bytesBuffer, r.Body, sizeLimit, r.ContentLength)
 
 		if e != nil {
 			glog.V(0).Infoln("Reading Content [ERROR]", e)

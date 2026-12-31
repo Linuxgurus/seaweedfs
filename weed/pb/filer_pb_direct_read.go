@@ -2,6 +2,7 @@ package pb
 
 import (
 	"container/heap"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,10 @@ const maxLogEntrySize = 1 << 30
 // the filer connection that carried the stream.
 var ErrLogFileRead = errors.New("read log file refs")
 
+// ErrLookupUnanswered marks a volume lookup the provider gave no answer to, so a
+// "volume N not found" from it says nothing about whether the volume exists.
+var ErrLookupUnanswered = errors.New("no answer to the volume lookup")
+
 // errReaderStopped signals that the entry consumer asked to stop (the merge
 // loop aborted or the caller hit a processing error). It is not a read failure.
 var errReaderStopped = errors.New("log entry reader stopped")
@@ -50,12 +55,19 @@ type PathFilter struct {
 // Filers are read in parallel (one goroutine per filer), each streaming
 // entries through a bounded channel.
 //
+// ctx bounds the replay: once it is done, the merge stops before the next
+// entry and the call returns ctx.Err() instead of reading the rest of the
+// refs, which can be days of log files for a subscription that resumed far
+// back. A subscriber cancels its follow to stop or to resubscribe, and must
+// not wait for the whole backlog first.
+//
 // progressFn, when non-nil, reports checkpoints the caller may resume from:
 // a timestamp is emitted once the merge has moved past it, so every entry
 // carrying it is already settled and the exclusive startTsNs filter cannot
 // skip a straggler sharing it. A stream dropped partway through then resumes
 // at the last checkpoint instead of re-reading the whole ref set.
 func ReadLogFileRefs(
+	ctx context.Context,
 	refs []*filer_pb.LogFileChunkRef,
 	newReader LogFileReaderFn,
 	startTsNs, stopTsNs int64,
@@ -85,7 +97,7 @@ func ReadLogFileRefs(
 		return
 	}
 
-	return readFilersMerged(filerOrder, perFiler, newReader, startTsNs, stopTsNs, filter, processEventFn, progressFn)
+	return readFilersMerged(ctx, filerOrder, perFiler, newReader, startTsNs, stopTsNs, filter, processEventFn, progressFn)
 }
 
 // readFilersMerged reads files from each filer in parallel (one producer
@@ -93,6 +105,7 @@ func ReadLogFileRefs(
 // then merges entries in timestamp order via min-heap. A single filer is the
 // degenerate one-stream merge.
 func readFilersMerged(
+	ctx context.Context,
 	filerOrder []string,
 	perFiler map[string][]*filer_pb.LogFileChunkRef,
 	newReader LogFileReaderFn,
@@ -117,6 +130,7 @@ func readFilersMerged(
 	// every file boundary and exit on their own. An abort must not wait for
 	// them — a producer can be wedged in an uncancellable chunk read, and
 	// joining it would stall the caller's retry loop behind a dead connection.
+	// The same holds when ctx ends the merge: the deferred close releases them.
 	stop := make(chan struct{})
 	var stopOnce sync.Once
 	closeStop := func() { stopOnce.Do(func() { close(stop) }) }
@@ -153,6 +167,7 @@ func readFilersMerged(
 		}
 	}
 	var pendingProgress int64
+	done := ctx.Done()
 
 	// Seed the min-heap with the first entry from each filer
 	pq := &logEntryHeap{}
@@ -165,16 +180,21 @@ func readFilersMerged(
 			}
 		case <-stop:
 			return lastTsNs, fatal()
+		case <-done:
+			return lastTsNs, ctx.Err()
 		}
 	}
 
 	// Merge loop
 	for pq.Len() > 0 {
 		// stop is closed only by setFatal here, so a closed stop means a reader
-		// aborted; lock-free bail on the hot path.
+		// aborted; lock-free bail on the hot path. A cancelled ctx ends the
+		// merge before the next entry, even when the callback cancelled it.
 		select {
 		case <-stop:
 			return lastTsNs, fatal()
+		case <-done:
+			return lastTsNs, ctx.Err()
 		default:
 		}
 
@@ -193,6 +213,8 @@ func readFilersMerged(
 		}
 		pendingProgress = item.entry.TsNs
 
+		// The next entry of this filer can be a slow chunk read away, or
+		// never come from a wedged one: wait for it only while ctx lasts.
 		select {
 		case entry, ok := <-streams[item.filerIdx].entryCh:
 			if ok {
@@ -200,6 +222,8 @@ func readFilersMerged(
 			}
 		case <-stop:
 			return lastTsNs, fatal()
+		case <-done:
+			return lastTsNs, ctx.Err()
 		}
 	}
 
@@ -313,6 +337,10 @@ func matchesFilter(resp *filer_pb.SubscribeMetadataResponse, filter PathFilter) 
 // Matches the server-side isChunkNotFoundError logic.
 func isChunkNotFound(err error) bool {
 	if err == nil {
+		return false
+	}
+	// "volume N not found" without an answer says nothing about the volume.
+	if errors.Is(err, ErrLookupUnanswered) {
 		return false
 	}
 	s := err.Error()

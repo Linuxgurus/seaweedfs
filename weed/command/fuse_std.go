@@ -7,12 +7,14 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mount"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
@@ -124,6 +126,8 @@ func runFuse(cmd *Command, args []string) bool {
 			mountOptions.filer = &parameter.value
 		case "filer.path":
 			mountOptions.filerMountRootPath = &parameter.value
+		case "filer.tokenFile":
+			mountOptions.filerTokenFile = &parameter.value
 		case "volumeName":
 			mountOptions.volumeName = &parameter.value
 		case "dirAutoCreate":
@@ -190,6 +194,8 @@ func runFuse(cmd *Command, args []string) bool {
 			}
 		case "cacheDirWrite":
 			mountOptions.cacheDirForWrite = &parameter.value
+		case "cacheMinFreeSpace":
+			mountOptions.cacheMinFreeSpace = &parameter.value
 		case "writeBufferSizeMB":
 			if parsed, err := strconv.ParseInt(parameter.value, 0, 64); err == nil {
 				mountOptions.writeBufferSizeMB = &parsed
@@ -212,8 +218,42 @@ func runFuse(cmd *Command, args []string) bool {
 			} else {
 				panic(fmt.Errorf("nonempty: %s", err))
 			}
+		case "defaultPermissions":
+			if parsed, err := strconv.ParseBool(parameter.value); err == nil {
+				mountOptions.defaultPermissions = &parsed
+			} else {
+				panic(fmt.Errorf("defaultPermissions: %s", err))
+			}
+		case "idmap":
+			if parsed, err := strconv.ParseBool(parameter.value); err == nil {
+				mountOptions.idmap = &parsed
+			} else {
+				panic(fmt.Errorf("idmap: %s", err))
+			}
 		case "volumeServerAccess":
 			mountOptions.volumeServerAccess = &parameter.value
+		case "sseS3Read":
+			if parsed, err := strconv.ParseBool(parameter.value); err == nil {
+				mountOptions.sseS3Read = &parsed
+			} else {
+				panic(fmt.Errorf("sseS3Read: %s", err))
+			}
+		case "sseS3Write":
+			parsed, err := strconv.ParseBool(parameter.value)
+			if err != nil {
+				panic(fmt.Errorf("sseS3Write: %s", err))
+			}
+			mountOptions.sseS3Write = &parsed
+		case "sseS3Write.incremental":
+			parsed, err := strconv.ParseBool(parameter.value)
+			if err != nil {
+				panic(fmt.Errorf("sseS3Write.incremental: %s", err))
+			}
+			mountOptions.sseS3Incremental = &parsed
+		case "sseS3Write.endpoint":
+			mountOptions.sseS3WriteEndpoint = &parameter.value
+		case "sseS3Read.endpoint":
+			mountOptions.sseS3ReadEndpoint = &parameter.value
 		case "map.uid":
 			mountOptions.uidMap = &parameter.value
 		case "map.gid":
@@ -253,6 +293,13 @@ func runFuse(cmd *Command, args []string) bool {
 				mountOptions.writebackCache = &parsed
 			} else {
 				fmt.Fprintf(os.Stderr, "failed to parse 'writebackCache' value %q: %v\n", parameter.value, err)
+				return false
+			}
+		case "concurrentWriteMerge":
+			if parsed, err := strconv.ParseBool(parameter.value); err == nil {
+				mountOptions.concurrentWriteMerge = &parsed
+			} else {
+				fmt.Fprintf(os.Stderr, "failed to parse 'concurrentWriteMerge' value %q: %v\n", parameter.value, err)
 				return false
 			}
 		case "asyncDio":
@@ -299,9 +346,31 @@ func runFuse(cmd *Command, args []string) bool {
 		}
 	}
 
+	if err := checkIdmap(runtime.GOOS, *mountOptions.idmap, *mountOptions.defaultPermissions); err != nil {
+		panic(err)
+	}
+	// The child checks it as well, but its output is discarded, so a bad
+	// value has to fail here with a readable error.
+	if _, err := parseCacheMinFreeSpace(&mountOptions); err != nil {
+		panic(err)
+	}
+	if err := checkSSES3Write(runtime.GOOS, &mountOptions); err != nil {
+		panic(err)
+	}
+	if *mountOptions.sseS3Write {
+		if err := mount.CheckSSES3WriteEndpoint(*mountOptions.sseS3WriteEndpoint); err != nil {
+			panic(err)
+		}
+	}
+	if *mountOptions.sseS3Read {
+		if err := mount.CheckSSES3ReadEndpoint(*mountOptions.sseS3ReadEndpoint); err != nil {
+			panic(err)
+		}
+	}
+
 	util_http.InitGlobalHttpClient()
 
-	// the master start the child, release it then finish himself
+	// the master starts the child and exits once the child mounted or failed
 	if masterProcess {
 		arg0, err := os.Executable()
 		if err != nil {
@@ -324,16 +393,8 @@ func runFuse(cmd *Command, args []string) bool {
 			panic(fmt.Errorf("master process can not start child process: %s", err))
 		}
 
-		err = child.Release()
-
-		if err != nil {
-			panic(fmt.Errorf("master process can not release child process: %s", err))
-		}
-
-		select {
-		case <-c:
-			return true
-		}
+		SetCommandExitStatus(waitForMountChild(c, child))
+		return true
 	}
 
 	if fusermountPath != "" {
@@ -346,6 +407,36 @@ func runFuse(cmd *Command, args []string) bool {
 		}
 	}
 
+	util.LogTransparentHugePages()
+
 	// just call "weed mount" command
 	return runMount(cmdMount, []string{})
+}
+
+// waitForMountChild returns 0 once the child signals that the mount is ready,
+// or a non-zero exit status when the child exits before that.
+func waitForMountChild(ready <-chan os.Signal, child *os.Process) int {
+	exited := make(chan int, 1)
+	go func() {
+		state, err := child.Wait()
+		if err != nil || state.ExitCode() <= 0 {
+			exited <- 1
+			return
+		}
+		exited <- state.ExitCode()
+	}()
+
+	select {
+	case <-ready:
+		return 0
+	case status := <-exited:
+		// the ready signal may still be in flight when the child exits right after sending it
+		select {
+		case <-ready:
+			return 0
+		case <-time.After(time.Second):
+		}
+		fmt.Fprintf(os.Stderr, "mount process %d exited before the mount was ready\n", child.Pid)
+		return status
+	}
 }

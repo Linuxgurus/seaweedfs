@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"net/http"
+	"strconv"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
@@ -18,15 +20,23 @@ import (
 // with no credentials to verify against, signature checking is skipped inside
 // newChunkedReader.
 func getRequestDataReader(s3a *S3ApiServer, r *http.Request) (io.ReadCloser, s3err.ErrorCode) {
+	return requestDataReader(s3a, r, isAwsChunkedUpload(r))
+}
+
+// requestDataReader is getRequestDataReader for a caller that tells whether the
+// body is aws-chunked.
+func requestDataReader(s3a *S3ApiServer, r *http.Request, awsChunked bool) (io.ReadCloser, s3err.ErrorCode) {
 	var s3ErrCode s3err.ErrorCode
 	signedSha256 := unwrapSignedPayload(&r.Body)
 	dataReader := r.Body
-	rAuthType := getRequestAuthType(r)
-	if rAuthType == authTypeStreamingSigned || rAuthType == authTypeStreamingUnsigned {
+	if awsChunked {
 		dataReader, s3ErrCode = s3a.iam.newChunkedReader(r)
-	}
-	if s3ErrCode != s3err.ErrNone {
-		return nil, s3ErrCode
+		if s3ErrCode != s3err.ErrNone {
+			return nil, s3ErrCode
+		}
+		if decoded, ok := decodedContentLength(r); ok {
+			dataReader = &decodedLengthLimiter{reader: dataReader, remaining: decoded}
+		}
 	}
 
 	expected, valid := expectedContentSha256(r)
@@ -48,6 +58,70 @@ func getRequestDataReader(s3a *S3ApiServer, r *http.Request) (io.ReadCloser, s3e
 		dataReader = &contentSha256Verifier{reader: dataReader, hasher: sha256.New(), expected: expected}
 	}
 	return dataReader, s3err.ErrNone
+}
+
+// isAwsChunkedUpload reports whether r's body is aws-chunked encoded, the
+// streaming forms getRequestDataReader decodes.
+func isAwsChunkedUpload(r *http.Request) bool {
+	authType := getRequestAuthType(r)
+	return authType == authTypeStreamingSigned || authType == authTypeStreamingUnsigned
+}
+
+// errDecodedLengthExceeded: an aws-chunked body decoded to more bytes than its
+// X-Amz-Decoded-Content-Length declared.
+var errDecodedLengthExceeded = errors.New("aws-chunked body is longer than its X-Amz-Decoded-Content-Length")
+
+// errDecodedLengthShort: an aws-chunked body ended before the length its
+// X-Amz-Decoded-Content-Length declared, as a short Content-Length body does.
+var errDecodedLengthShort = fmt.Errorf("aws-chunked body is shorter than its X-Amz-Decoded-Content-Length: %w", io.ErrUnexpectedEOF)
+
+// decodedContentLength is the X-Amz-Decoded-Content-Length an aws-chunked
+// request declares, when it carries a valid one.
+func decodedContentLength(r *http.Request) (int64, bool) {
+	v := r.Header.Get("X-Amz-Decoded-Content-Length")
+	if v == "" {
+		return 0, false
+	}
+	decoded, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || decoded < 0 {
+		return 0, false
+	}
+	return decoded, true
+}
+
+// decodedLengthLimiter holds an aws-chunked body to its declared decoded
+// length. The upload budget charges a request of unknown Content-Length by that
+// header, so a body that ran past it would hold bytes nobody reserved; it fails
+// instead. A body that ends short fails too, since the object's size is taken
+// from that header before the body is read.
+type decodedLengthLimiter struct {
+	reader    io.ReadCloser
+	remaining int64
+}
+
+func (l *decodedLengthLimiter) Read(p []byte) (int, error) {
+	if l.remaining <= 0 {
+		// Everything declared has been read: the body must end here.
+		var probe [1]byte
+		n, err := l.reader.Read(probe[:])
+		if n > 0 {
+			return 0, errDecodedLengthExceeded
+		}
+		return 0, err
+	}
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
+	}
+	n, err := l.reader.Read(p)
+	l.remaining -= int64(n)
+	if err == io.EOF && l.remaining > 0 {
+		err = errDecodedLengthShort
+	}
+	return n, err
+}
+
+func (l *decodedLengthLimiter) Close() error {
+	return l.reader.Close()
 }
 
 // expectedContentSha256 decodes the x-amz-content-sha256 header when it declares

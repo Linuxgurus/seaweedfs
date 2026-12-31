@@ -272,7 +272,7 @@ func TestInclusiveDiskCursorOnWatermarkStillAdvances(t *testing.T) {
 // exits must run before the reporter marks the stream parked, or a healthy
 // completion leaves a phantom "still behind" trace.
 func TestParkOnGapExits(t *testing.T) {
-	fs := &FilerServer{knownListeners: map[int32]int32{7: 3}}
+	fs := &FilerServer{knownListeners: map[int32]int64{7: 3}}
 	req := &filer_pb.SubscribeMetadataRequest{ClientId: 7, ClientEpoch: 3}
 	cursorTs := time.Now().UnixNano()
 	cursor := log_buffer.NewMessagePosition(cursorTs, -2)
@@ -465,7 +465,7 @@ func TestReportUnprovenAggregatedCrossing(t *testing.T) {
 // the unproven-crossing counter records the loss. A stall with nothing evicted
 // past the cursor has nothing to skip and keeps waiting on a fresh cycle.
 func TestParkOnGapStallOutcomes(t *testing.T) {
-	fs := &FilerServer{knownListeners: map[int32]int32{7: 3}}
+	fs := &FilerServer{knownListeners: map[int32]int64{7: 3}}
 	req := &filer_pb.SubscribeMetadataRequest{ClientId: 7, ClientEpoch: 3}
 
 	lb := log_buffer.NewLogBuffer("park-stall", time.Minute, nil, nil, nil)
@@ -670,5 +670,78 @@ func TestRingServesCursor(t *testing.T) {
 					cursor, tc.earliest, tc.evictedTsNs, tc.peerStartTsNs, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestGapPassEndsTheStallWhenMemoryServesTheCursor: a subscriber that parked
+// for entries the ring did not have yet, and then went on reading the ring,
+// is no longer stalled. Left running, its stall clock makes the first real gap
+// it meets, however much later, look older than maxGapStall: the park gives up
+// at once and skips events a peer would have flushed within the minute.
+func TestGapPassEndsTheStallWhenMemoryServesTheCursor(t *testing.T) {
+	crossings := func() float64 {
+		m := &dto.Metric{}
+		if err := stats.FilerSubscribeUnprovenGapCrossings.WithLabelValues("aggregated").Write(m); err != nil {
+			t.Fatal(err)
+		}
+		return m.GetCounter().GetValue()
+	}
+	signalled := func() chan struct{} {
+		ch := make(chan struct{}, 1)
+		ch <- struct{}{}
+		return ch
+	}
+
+	now := time.Now().UnixNano()
+	var earliest time.Time // the ring is empty
+	var evicted, flushed int64
+	p := &gapPass{
+		fs:        &FilerServer{knownListeners: map[int32]int64{7: 3}},
+		req:       &filer_pb.SubscribeMetadataRequest{ClientId: 7, ClientEpoch: 3},
+		gapStall:  &gapStallReporter{scope: "aggregated", clientName: "c", pathPrefix: "/"},
+		earliest:  func() time.Time { return earliest },
+		evicted:   func() int64 { return evicted },
+		flushed:   func() int64 { return flushed },
+		gapReason: func(time.Time, int64) string { return "test gap" },
+	}
+	defer p.gapStall.close()
+
+	// 1. Nothing in the ring yet: the subscriber parks until data arrives.
+	p.dataChan = signalled()
+	cursor := log_buffer.NewMessagePosition(now, gapResumeCursorOffset)
+	latch := error(log_buffer.ResumeFromDiskError)
+	if got := p.resolve(context.Background(), &cursor, &latch, false); got != gapContinue {
+		t.Fatalf("with an empty ring: outcome %v, want gapContinue after the park", got)
+	}
+	if p.gapStall.stalledFor() == 0 {
+		t.Fatal("precondition: the park did not start the stall clock")
+	}
+	p.gapStall.since = time.Now().Add(-2 * maxGapStall)
+
+	// 2. Data arrived and the ring serves the cursor: the read goes on.
+	earliest = time.Unix(0, now-int64(time.Second))
+	latch = nil
+	if got := p.resolve(context.Background(), &cursor, &latch, false); got != gapProceed {
+		t.Fatalf("with the ring serving the cursor: outcome %v, want gapProceed", got)
+	}
+	if stalled := p.gapStall.stalledFor(); stalled != 0 {
+		t.Errorf("the subscriber reads from memory, yet counts as stalled for %v", stalled)
+	}
+
+	// 3. Much later the ring evicts past the cursor, into a range no peer has
+	// flushed yet. That gap has only just opened: the subscriber must wait for
+	// it, not skip it.
+	evicted = now + int64(3*time.Second)
+	earliest = time.Unix(0, evicted+1)
+	p.gapChan = signalled()
+	before := crossings()
+	if got := p.resolve(context.Background(), &cursor, &latch, false); got != gapContinue {
+		t.Fatalf("on a fresh gap: outcome %v, want gapContinue after the park", got)
+	}
+	if got := cursor.Time.UnixNano(); got != now {
+		t.Fatalf("the cursor skipped a gap it had waited %v for: moved from %v to %v", p.gapStall.stalledFor(), time.Unix(0, now), time.Unix(0, got))
+	}
+	if got := crossings(); got != before {
+		t.Fatalf("a gap that had just opened was given up on: the loss counter moved by %v", got-before)
 	}
 }

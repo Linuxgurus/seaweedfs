@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -24,10 +26,17 @@ func (wfs *WFS) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFile
 }
 
 // isRetryableFilerCall decides whether withFilerClient tries a failed call
-// again. A filer verdict, such as a read-only path, is final whatever its
-// message says, and the path it names can contain "transport".
+// again. A filer verdict, such as a read-only path, and a consumer that
+// stopped following are final whatever their message says, and the path or
+// cause they name can contain "transport".
 func isRetryableFilerCall(err error) bool {
-	return !filer_pb.IsFilerVerdict(err) && util.IsTransientError(err)
+	return !filer_pb.IsFilerVerdict(err) && !endsFollowAttempt(err) && util.IsTransientError(err)
+}
+
+// endsFollowAttempt reports a metadata follow its consumer ended, for good or
+// to resubscribe: no other filer should run the same attempt.
+func endsFollowAttempt(err error) bool {
+	return errors.Is(err, pb.ErrStopFollowing) || errors.Is(err, pb.ErrResubscribe)
 }
 
 // withFilerClient walks the filer addresses until one answers fn. callWait
@@ -44,23 +53,55 @@ func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWai
 
 		i := atomic.LoadInt32(&wfs.option.filerIndex)
 		n := len(wfs.option.FilerAddresses)
+		hedge := !streamingMode && n > 1
 		for x := 0; x < n; x++ {
 
 			filerGrpcAddress := wfs.option.FilerAddresses[i].ToGrpcAddress()
-			err = wfs.callFiler(ctx, streamingMode, callWait, filerGrpcAddress, fn)
+			call, reads := fn, (*hedgedReads)(nil)
+			if hedge {
+				filer := i
+				call = func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+					reads = wfs.hedgeReads(filer, client)
+					err := fn(ctx, reads)
+					if err != nil && reads.answeredBy.Load() != filer {
+						return &hedgeFilerError{err}
+					}
+					return err
+				}
+			}
+			err = wfs.callFiler(ctx, streamingMode, callWait, filerGrpcAddress, call)
+			var hedgeErr *hedgeFilerError
+			if errors.As(err, &hedgeErr) {
+				err = hedgeErr.err
+			}
+			// the filer to ask first from now on: the one that answered
+			answered := i
+			if reads != nil {
+				answered = reads.answeredBy.Load()
+			}
 
 			if err != nil {
 				// glog.V(0).Infof("WithFilerClient %d %v: %v", x, filerGrpcAddress, err)
-				// A verdict is the filer's answer, and another filer would give
-				// the same one. Stop here, so that a later filer's transport
-				// error cannot replace it and turn it into a retry.
-				if filer_pb.IsFilerVerdict(err) {
-					atomic.StoreInt32(&wfs.option.filerIndex, i)
+				// A verdict or a missing entry is the filer's answer, and
+				// another filer would give the same one. Stop here, so that a
+				// later filer's transport error cannot replace it and turn it
+				// into a retry. A consumer that stopped following, or asked to
+				// resubscribe, is done with this attempt on every filer.
+				if filer_pb.IsFilerVerdict(err) || errors.Is(err, filer_pb.ErrNotFound) || endsFollowAttempt(err) {
+					atomic.StoreInt32(&wfs.option.filerIndex, answered)
 					return err
 				}
 			} else {
-				atomic.StoreInt32(&wfs.option.filerIndex, i)
+				atomic.StoreInt32(&wfs.option.filerIndex, answered)
 				return nil
+			}
+
+			if hedgeErr != nil {
+				// Another filer took the read and failed it: the walk's own
+				// filer is still to be asked, alone this time.
+				hedge = false
+				x--
+				continue
 			}
 
 			i++
@@ -72,6 +113,79 @@ func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWai
 		return err
 	})
 
+}
+
+// askAgainAttempts bounds how often askAfresh asks again after an attempt got
+// no answer.
+const askAgainAttempts = 3
+
+// errNoAnswer ends an askAfresh attempt that got no answer. It is not
+// transient on purpose: askAfresh asks again itself, on a new connection and
+// within its own bound, rather than through RetryOnError's sleeps.
+var errNoAnswer = errors.New("the filer did not answer")
+
+// askAfresh runs ask on a filer over a connection of its own, the way a
+// rename's unary fallback reaches a filer, to read what a request whose answer
+// was lost left behind. Behind a load balancer such as a Kubernetes Service a
+// new connection can reach another filer, where the cached channel stays
+// pinned to the one that stopped answering. ask returns nil once it has the
+// filer's answer, or the failure the filer gave; a transport error, or an
+// attempt that outlasts the call bound, is no answer, and askAfresh asks again
+// on a new connection, so the whole takes at most askAgainAttempts call
+// bounds. Each attempt takes at most its share of the time left, split over
+// the filer addresses its walk asks, so that filers that do not answer cannot
+// use up the time the next connection needs. The walk runs ask once per filer
+// and the last one to run speaks for the attempt, so ask resets whatever it
+// sets.
+// askAfresh reports whether a filer answered.
+func (wfs *WFS) askAfresh(ctx context.Context, ask func(ctx context.Context, client filer_pb.SeaweedFilerClient) error) bool {
+	ctx, cancel := context.WithTimeout(ctx, askAgainAttempts*wfs.filerRPCWait())
+	defer cancel()
+	for attempt := 1; attempt <= askAgainAttempts && ctx.Err() == nil; attempt++ {
+		var answered bool
+		wait := wfs.filerRPCWait()
+		if deadline, ok := ctx.Deadline(); ok {
+			if share := time.Until(deadline) / time.Duration(askAgainAttempts-attempt+1); share < wait {
+				wait = share
+			}
+		}
+		if n := len(wfs.option.FilerAddresses); n > 1 {
+			wait /= time.Duration(n)
+		}
+		_ = wfs.withFilerClient(ctx, true, 0, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			answered = false
+			attemptCtx, cancelAttempt := context.WithTimeout(ctx, wait)
+			defer cancelAttempt()
+			err := ask(attemptCtx, client)
+			// A filer that saw the deadline pass first sends DeadlineExceeded
+			// before attemptCtx expires here.
+			if err != nil && (attemptCtx.Err() != nil || renameAnswerLost(err) || util.IsTransientError(err)) {
+				return errNoAnswer
+			}
+			answered = true
+			return err
+		})
+		if answered {
+			return true
+		}
+	}
+	return false
+}
+
+// lookupAfresh reads dir/name as askAfresh asks: the entry, or nil when the
+// filer answered that nothing is there or no filer answered.
+func (wfs *WFS) lookupAfresh(ctx context.Context, dir, name string) *filer_pb.Entry {
+	var found *filer_pb.Entry
+	wfs.askAfresh(ctx, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		found = nil
+		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
+		found = resp.GetEntry()
+		return err
+	})
+	return found
 }
 
 // filerRPCWait bounds one filer call when the callers' RPCs carry no deadline
@@ -96,7 +210,7 @@ func (wfs *WFS) filerRPCWait() time.Duration {
 func (wfs *WFS) callFiler(ctx context.Context, streamingMode bool, callWait time.Duration, filerGrpcAddress string, fn func(ctx context.Context, client filer_pb.SeaweedFilerClient) error) error {
 	if streamingMode {
 		return pb.WithGrpcClient(ctx, streamingMode, wfs.signature, func(grpcConnection *grpc.ClientConn) error {
-			return fn(ctx, filer_pb.NewSeaweedFilerClient(grpcConnection))
+			return fn(ctx, wfs.newFilerClient(grpcConnection))
 		}, filerGrpcAddress, false, wfs.option.GrpcDialOption)
 	}
 
@@ -109,7 +223,7 @@ func (wfs *WFS) callFiler(ctx context.Context, streamingMode bool, callWait time
 	done := make(chan error, 1)
 	go func() {
 		done <- pb.WithGrpcClient(attemptCtx, streamingMode, wfs.signature, func(grpcConnection *grpc.ClientConn) error {
-			return fn(attemptCtx, filer_pb.NewSeaweedFilerClient(grpcConnection))
+			return fn(attemptCtx, wfs.newFilerClient(grpcConnection))
 		}, filerGrpcAddress, false, wfs.option.GrpcDialOption)
 	}()
 
@@ -140,6 +254,14 @@ func (wfs *WFS) callFiler(ctx context.Context, streamingMode bool, callWait time
 		}
 		return status.Error(codes.Unavailable, fmt.Sprintf("filer %s: call timed out", filerGrpcAddress))
 	}
+}
+
+// newFilerClient authorizes each call through the client with the mount's
+// filer token source, resolved per attempt so a retry carries a replaced
+// token. The cached channel itself carries no identity. Creates and updates
+// carry the assignment proofs of the new chunks they store.
+func (wfs *WFS) newFilerClient(conn *grpc.ClientConn) filer_pb.SeaweedFilerClient {
+	return filer_pb.NewSeaweedFilerClient(wfs.chunkProofs.conn(security.WithFilerClientAuth(conn, wfs.option.FilerTokenSource)))
 }
 
 func (wfs *WFS) AdjustedUrl(location *filer_pb.Location) string {

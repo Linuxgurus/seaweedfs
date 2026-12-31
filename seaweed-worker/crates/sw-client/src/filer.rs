@@ -323,6 +323,9 @@ pub struct FilerConfig {
     pub version: String,
     pub cluster_id: String,
     pub filer_group: String,
+    /// The digest the cluster writes ETags and chunk digests in, "md5" or
+    /// "sha256"; empty from a filer that predates the setting.
+    pub digest: String,
 }
 
 impl From<GetFilerConfigurationResponse> for FilerConfig {
@@ -337,6 +340,7 @@ impl From<GetFilerConfigurationResponse> for FilerConfig {
             version: r.version,
             cluster_id: r.cluster_id,
             filer_group: r.filer_group,
+            digest: r.digest,
         }
     }
 }
@@ -506,6 +510,7 @@ impl FilerClient {
         let req = LookupDirectoryEntryRequest {
             directory: directory.to_string(),
             name: name.to_string(),
+            ..Default::default()
         };
         match self.inner.lookup_directory_entry(req).await {
             Ok(resp) => {
@@ -560,6 +565,7 @@ impl FilerClient {
             .map(|(directory, name)| LookupDirectoryEntryRequest {
                 directory: directory.clone(),
                 name: name.clone(),
+                ..Default::default()
             })
             .collect();
         let response = match self
@@ -986,6 +992,7 @@ impl FilerClient {
             renew_token: renew_token.to_string(),
             is_moved: false,
             owner: owner.to_string(),
+            wait_ms: 0,
         };
         let resp = self
             .inner
@@ -1019,7 +1026,7 @@ impl FilerClient {
         &mut self,
         client_name: &str,
         client_id: i32,
-        client_epoch: i32,
+        client_epoch: i64,
         since_ns: i64,
     ) -> Result<tonic::Streaming<SubscribeMetadataResponse>> {
         let req = SubscribeMetadataRequest {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -28,7 +29,7 @@ var ErrTruncatedBody = errors.New("truncated request body")
 // ChunkedUploadResult contains the result of a chunked upload
 type ChunkedUploadResult struct {
 	FileChunks   []*filer_pb.FileChunk
-	Md5Hash      hash.Hash
+	Md5Hash      hash.Hash // nil when ChunkedUploadOption.SkipMd5Hash is set
 	TotalSize    int64
 	SmallContent []byte // For files smaller than threshold
 }
@@ -44,9 +45,25 @@ type ChunkedUploadOption struct {
 	Jwt             security.EncodedJwt
 	MimeType        string
 	Cipher          bool // encrypt data on volume servers
-	AssignFunc      func(ctx context.Context, count int, expectedDataSize uint64) (*VolumeAssignRequest, *AssignResult, error)
-	UploadFunc      func(ctx context.Context, data []byte, option *UploadOption) (*UploadResult, error) // Optional: for testing
-	LookupJwtFunc   func(ctx context.Context, fileId string) security.EncodedJwt                        // Optional: renews the volume JWT for a cleanup delete
+	// PairMap is sent with every chunk as request headers ("Seaweed-" prefixed
+	// keys); the volume server stores them in the needle's Pairs.
+	PairMap       map[string]string
+	AssignFunc    func(ctx context.Context, count int, expectedDataSize uint64) (*VolumeAssignRequest, *AssignResult, error)
+	UploadFunc    func(ctx context.Context, data []byte, option *UploadOption) (*UploadResult, error) // Optional: for testing
+	LookupJwtFunc func(ctx context.Context, fileId string) security.EncodedJwt                        // Optional: renews the volume JWT for a cleanup delete
+
+	// Digest names the target filer's digest, so the content and chunk
+	// digests match what that filer holds; empty uses this process's mode.
+	Digest string
+
+	// SkipMd5Hash leaves the body out of the whole-content digest, for a
+	// caller that hashes the body itself or does not read
+	// ChunkedUploadResult.Md5Hash, which is then nil. Chunk digests are kept.
+	SkipMd5Hash bool
+
+	// BodyDeadline opts every chunk write (relay and fan-out) into the body
+	// deadline; see UploadOption.BodyDeadline.
+	BodyDeadline bool
 }
 
 var chunkBufferPool = sync.Pool{
@@ -64,8 +81,12 @@ func UploadReaderInChunks(ctx context.Context, reader io.Reader, opt *ChunkedUpl
 
 func uploadReaderInChunks(ctx context.Context, reader io.Reader, opt *ChunkedUploadOption, prepare func([]byte, *UploadOption) (*preparedUpload, error)) (*ChunkedUploadResult, error) {
 
-	md5Hash := util.NewMd5()
-	var partReader = io.TeeReader(reader, md5Hash)
+	var md5Hash hash.Hash
+	var partReader = reader
+	if !opt.SkipMd5Hash {
+		md5Hash = util.NewMd5For(opt.Digest)
+		partReader = io.TeeReader(reader, md5Hash)
+	}
 
 	var fileChunks []*filer_pb.FileChunk
 	var fileChunksLock sync.Mutex
@@ -74,8 +95,7 @@ func uploadReaderInChunks(ctx context.Context, reader io.Reader, opt *ChunkedUpl
 	var chunkOffset int64 = 0
 
 	var wg sync.WaitGroup
-	const bytesBufferCounter = 4
-	bytesBufferLimitChan := make(chan struct{}, bytesBufferCounter)
+	bytesBufferLimitChan := make(chan struct{}, util.ChunkBuffers(ctx, int64(opt.ChunkSize)))
 
 	// objectFailed reports whether another chunk has already doomed the upload,
 	// so an in-flight chunk stops spending its retry budget on bytes nobody
@@ -115,11 +135,9 @@ uploadLoop:
 
 		// Get buffer from pool
 		bytesBuffer := chunkBufferPool.Get().(*bytes.Buffer)
-		limitedReader := io.LimitReader(partReader, int64(opt.ChunkSize))
-		bytesBuffer.Reset()
 
 		// Read one chunk
-		dataSize, err := bytesBuffer.ReadFrom(limitedReader)
+		dataSize, err := util.ReadChunk(bytesBuffer, partReader, int(opt.ChunkSize))
 		if err != nil {
 			// Attach offset + bytes-read to distinguish client disconnect
 			// before any data (offset=0,got=0) from mid-stream truncation.
@@ -183,7 +201,7 @@ uploadLoop:
 			}()
 
 			// Hash and prepare only this bounded chunk before minting its volume JWT.
-			chunkMd5 := util.Md5(buf.Bytes())
+			chunkMd5 := util.Md5For(opt.Digest, buf.Bytes())
 			chunkMd5B64 := base64.StdEncoding.EncodeToString(chunkMd5[:])
 			var prepared *preparedUpload
 			if opt.UploadFunc == nil {
@@ -223,6 +241,11 @@ uploadLoop:
 			// A target that fills up, loses its replica peer, or goes away fails
 			// every attempt against the same fid, so ask for a fresh assignment and
 			// retry there rather than losing the whole object to one bad volume.
+			// Back-pressure (an overload, or a body cut at the body deadline)
+			// gets one fresh assignment only: a cluster short of upload budget
+			// or link rate is not helped by being asked again while this chunk
+			// holds its buffer, and the client is told to slow down instead.
+			backpressureReassigned := false
 			for attempt := 1; ; attempt++ {
 				uploadResult, uploadResultErr = uploadChunk(ctx, assignResult, buf.Bytes(), prepared, jwt, chunkMd5B64, opt)
 				if uploadResultErr == nil {
@@ -232,9 +255,15 @@ uploadLoop:
 				// failed write can still leave a copy behind. No chunk will name
 				// this fid whether we retry or give up here, and an unreferenced
 				// needle is not garbage vacuum can find, so drop it either way.
-				deleteChunkFromHolders(chunkHolders(assignResult), assignResult.Fid, jwt, opt)
+				cleanUpChunk(chunkHolders(assignResult), assignResult.Fid, jwt, opt)
 				if attempt == chunkAssignAttempts || !ShouldReassignUpload(uploadResultErr) || objectFailed() {
 					break
+				}
+				if IsUploadBackpressure(uploadResultErr) {
+					if backpressureReassigned {
+						break
+					}
+					backpressureReassigned = true
 				}
 				glog.V(2).Infof("re-assigning chunk at offset %d after attempt %d/%d: %v", offset, attempt, chunkAssignAttempts, uploadResultErr)
 				_, assignResult, assignErr = opt.AssignFunc(ctx, 1, uint64(size))
@@ -356,7 +385,7 @@ func uploadChunk(ctx context.Context, assignResult *AssignResult, data []byte, p
 // chunkUploadOption holds the settings that shape a chunk's bytes, shared by
 // its preparation and every upload of it.
 func chunkUploadOption(opt *ChunkedUploadOption) *UploadOption {
-	return &UploadOption{Cipher: opt.Cipher, MimeType: opt.MimeType}
+	return &UploadOption{Cipher: opt.Cipher, MimeType: opt.MimeType, PairMap: opt.PairMap, Digest: opt.Digest, BodyDeadline: opt.BodyDeadline}
 }
 
 // chunkHolders returns the assigned volume plus its replica holders.
@@ -390,7 +419,7 @@ func uploadChunkToHolders(ctx context.Context, hosts []string, fid string, prepa
 	outcomes := make(chan outcome, len(hosts))
 	for _, host := range hosts {
 		go func(host string) {
-			uploadUrl := fmt.Sprintf("http://%s/%s?type=replicate", host, fid)
+			uploadUrl := fmt.Sprintf("http://%s/%s?type=replicate&%s=%s", host, fid, ReplicateSourceParam, ReplicateSourceClient)
 			if fsync {
 				uploadUrl += "&fsync=true"
 			}
@@ -427,8 +456,11 @@ func uploadChunkToHolders(ctx context.Context, hosts []string, fid string, prepa
 	}
 	if firstErr != nil {
 		// A failed fan-out records no chunk, so roll back the copies that landed
-		// before the cancel rather than leaking them as orphans.
-		deleteChunkFromHolders(succeeded, fid, jwt, opt)
+		// before the cancel rather than leaking them as orphans. A holder that
+		// did not answer (cancelled, the caller gone) may still commit what it
+		// already received; the chunk loop's cleanup in uploadReaderInChunks
+		// deletes the fid from every holder after any failed attempt.
+		cleanUpChunk(succeeded, fid, jwt, opt)
 		return nil, firstErr
 	}
 	return first, nil
@@ -439,6 +471,59 @@ func uploadChunkToHolders(ctx context.Context, hosts []string, fid string, prepa
 // rollback of a failed fan-out.
 const cleanupJwtLookupTimeout = 10 * time.Second
 
+// cleanupDeleteTimeout bounds each delete of a cleanup, its answer included.
+// The holder asked is often the one that just failed the write, and one that
+// stalls must not hold the upload, or the cleanup of the other holders.
+var cleanupDeleteTimeout = 10 * time.Second
+
+// Cleanups counts deletes that outlive the request that started them. A
+// sync.WaitGroup panics when one starts while a stopping process waits, as an
+// upload the shutdown cut off does.
+type Cleanups struct {
+	running atomic.Int64
+}
+
+// Go runs cleanup in the background.
+func (c *Cleanups) Go(cleanup func()) {
+	c.running.Add(1)
+	go func() {
+		defer c.running.Add(-1)
+		cleanup()
+	}()
+}
+
+// Wait waits up to limit for the running cleanups and reports whether they
+// finished.
+func (c *Cleanups) Wait(limit time.Duration) bool {
+	for deadline := time.Now().Add(limit); c.running.Load() > 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
+	return true
+}
+
+// pendingChunkCleanups are the cleanups cleanUpChunk started.
+var pendingChunkCleanups Cleanups
+
+// WaitForChunkCleanups waits up to limit for the failed attempts of finished
+// uploads to be deleted, for a process about to stop. It reports whether every
+// cleanup finished.
+func WaitForChunkCleanups(limit time.Duration) bool {
+	return pendingChunkCleanups.Wait(limit)
+}
+
+// cleanUpChunk deletes a failed attempt's fid from its holders without making
+// the upload wait for it. The holder asked is often the one that just failed
+// the write, and a delete waits behind that holder's queued writes: up to
+// cleanupDeleteTimeout per holder that the caller's client would otherwise
+// spend waiting for an answer the cleanup cannot change.
+func cleanUpChunk(hosts []string, fid string, jwt security.EncodedJwt, opt *ChunkedUploadOption) {
+	pendingChunkCleanups.Go(func() {
+		deleteChunkFromHolders(hosts, fid, jwt, opt)
+	})
+}
+
 // deleteChunkFromHolders best-effort removes a needle from each holder it landed
 // on, using type=replicate so the volume drops only its local copy. A failed
 // delete falls back to vacuum reclaiming the orphan.
@@ -448,16 +533,21 @@ func deleteChunkFromHolders(hosts []string, fid string, jwt security.EncodedJwt,
 	// Each holder's delete is retried at most once, and a slow holder that
 	// outlives the renewed token can still trigger another renewal.
 	deleteJwt := jwt
+	deleteFrom := func(url string, jwt security.EncodedJwt) ([]byte, int, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupDeleteTimeout)
+		defer cancel()
+		return util_http.DeleteProxied(ctx, url, string(jwt))
+	}
 	for _, host := range hosts {
-		deleteUrl := fmt.Sprintf("http://%s/%s?type=replicate", host, fid)
-		body, status, err := util_http.DeleteProxied(deleteUrl, string(deleteJwt))
+		deleteUrl := fmt.Sprintf("http://%s/%s?type=replicate&%s=%s", host, fid, ReplicateSourceParam, ReplicateSourceClient)
+		body, status, err := deleteFrom(deleteUrl, deleteJwt)
 		if status == http.StatusUnauthorized && opt.LookupJwtFunc != nil {
 			lookupCtx, cancel := context.WithTimeout(context.Background(), cleanupJwtLookupTimeout)
 			token := opt.LookupJwtFunc(lookupCtx, fid)
 			cancel()
 			if token != "" {
 				deleteJwt = token
-				body, status, err = util_http.DeleteProxied(deleteUrl, string(deleteJwt))
+				body, status, err = deleteFrom(deleteUrl, deleteJwt)
 			}
 		}
 		if err != nil {

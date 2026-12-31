@@ -47,9 +47,10 @@ type VendedCredentials struct {
 // CredentialVendor mints credentials limited to a single table's prefix for a
 // caller the catalog has already authenticated and authorized, read-only when
 // readOnly is set. A nil result with no error means the deployment has vending
-// switched off.
+// switched off. requestedSeconds > 0 asks for a session shorter than the
+// configured one (never longer); 0 keeps the configured lifetime.
 type CredentialVendor interface {
-	VendTableCredentials(ctx context.Context, principal, bucket, prefix string, readOnly bool) (*VendedCredentials, error)
+	VendTableCredentials(ctx context.Context, principal, bucket, prefix string, readOnly bool, requestedSeconds int64) (*VendedCredentials, error)
 }
 
 // Server implements the Iceberg REST Catalog API.
@@ -61,6 +62,7 @@ type Server struct {
 	credentialValidator CredentialValidator
 	credentialVendor    CredentialVendor
 	s3Endpoint          string // http(s):// URL advertised in LoadTable FileIO config
+	s3Region            string // region advertised beside s3Endpoint; empty means us-east-1
 }
 
 // NewServer creates a new Iceberg REST Catalog server.
@@ -75,6 +77,9 @@ func NewServer(filerClient FilerClient, authenticator S3Authenticator) *Server {
 	}
 	if checker, ok := authenticator.(interface{ IsConfiguredAccountID(string) bool }); ok {
 		manager.SetLocalAccountChecker(checker.IsConfiguredAccountID)
+	}
+	if evaluator, ok := authenticator.(s3tables.IAMPolicyEvaluator); ok {
+		manager.SetIAMPolicyEvaluator(evaluator)
 	}
 	if source, ok := authenticator.(interface {
 		TrustedOIDCIssuers(context.Context) []string
@@ -105,6 +110,11 @@ func (s *Server) SetCredentialValidator(cv CredentialValidator) {
 // without separately discovering the S3 API address. See issue #9103.
 func (s *Server) SetS3Endpoint(endpoint string) {
 	s.s3Endpoint = endpoint
+}
+
+// SetS3Region configures the region advertised beside the S3 endpoint.
+func (s *Server) SetS3Region(region string) {
+	s.s3Region = region
 }
 
 // RegisterRoutes registers Iceberg REST API routes on the provided router.
@@ -268,6 +278,7 @@ func (w *responseWriter) WriteHeader(code int) {
 
 func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(s3tables.WithCaller(r.Context(), r))
 		// A request carrying a Bearer token is an Iceberg REST client. When
 		// the token is invalid or expired, answer 401 immediately so clients
 		// (Iceberg Java OAuth2Manager, pyiceberg) refresh their token and

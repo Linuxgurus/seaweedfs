@@ -269,7 +269,7 @@ func (vc *vidMapClient) LookupVolumeIdsWithFallback(ctx context.Context, volumeI
 				// with them would make a gRPC handler drop its response.
 				return batchResult, nil
 			}
-			return batchResult, fmt.Errorf("provider lookup failed: %w", err)
+			return batchResult, fmt.Errorf("provider lookup failed: %w: %w", pb.ErrLookupUnanswered, err)
 		}
 		for _, vidString := range stillNeedLookup {
 			// The provider answered, so its answer replaces what was set
@@ -414,6 +414,14 @@ func (vc *vidMapClient) resetVidMap() {
 	vc.vidMapEpoch++
 	vc.recentDeletesMu.Unlock()
 	vc.vidMap.reset()
+}
+
+func (vc *vidMapClient) serversLearnedIn(generation uint64) ([]pb.ServerAddress, uint64) {
+	return vc.vidMap.serversLearnedIn(generation)
+}
+
+func (vc *vidMapClient) currentGeneration() uint64 {
+	return vc.vidMap.currentGeneration()
 }
 
 // clearVidMap drops every location, for a cache whose feed restarted without

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 )
 
@@ -24,6 +25,7 @@ type RESTErrorResponse struct {
 	RequestID  string   `xml:"RequestId" json:"RequestId"`
 	Key        string   `xml:"Key,omitempty" json:"Key,omitempty"`
 	BucketName string   `xml:"BucketName,omitempty" json:"BucketName,omitempty"`
+	Region     string   `xml:"Region,omitempty" json:"Region,omitempty"`
 
 	// Underlying HTTP status code for the returned error
 	StatusCode int `xml:"-" json:"-"`
@@ -61,6 +63,7 @@ const (
 	ErrNoSuchKey
 	ErrNoSuchVersion
 	ErrNoSuchUpload
+	ErrNoSuchPart
 	ErrInvalidBucketName
 	ErrInvalidBucketState
 	ErrInvalidDigest
@@ -180,6 +183,15 @@ const (
 	// The request's snapshot changed during a conditional write; clients can retry.
 	ErrConditionalRequestConflict
 	ErrNoSuchPublicAccessBlockConfiguration
+	// An AccessControlPolicy body that does not validate against the S3
+	// schema, such as a grant whose Permission is missing or unknown.
+	ErrMalformedACL
+	// An in-place update of an object met another write of it on every attempt.
+	ErrOperationAborted
+	// The SigV4 credential scope names a region other than the configured one.
+	ErrAuthorizationHeaderWrongRegion
+	ErrAuthorizationQueryWrongRegion
+	ErrMountFullUploadRequired
 )
 
 // Error message constants for checksum validation
@@ -341,6 +353,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrNoSuchUpload: {
 		Code:           "NoSuchUpload",
 		Description:    "The specified multipart upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.",
+		HTTPStatusCode: http.StatusNotFound,
+	},
+	ErrNoSuchPart: {
+		Code:           "NoSuchPart",
+		Description:    "The specified part does not exist. The part may not have been uploaded.",
 		HTTPStatusCode: http.StatusNotFound,
 	},
 	ErrInternalError: {
@@ -610,6 +627,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Description:    "A header you provided implies functionality that is not implemented",
 		HTTPStatusCode: http.StatusNotImplemented,
 	},
+	ErrMountFullUploadRequired: {
+		Code:           s3_constants.MountSSES3FullRequired,
+		Description:    "The current expiration rule requires a full mount upload",
+		HTTPStatusCode: http.StatusPreconditionFailed,
+	},
 	ErrPreconditionFailed: {
 		Code:           "PreconditionFailed",
 		Description:    "At least one of the pre-conditions you specified did not hold",
@@ -618,6 +640,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrConditionalRequestConflict: {
 		Code:           "ConditionalRequestConflict",
 		Description:    "A conflicting conditional operation is currently in progress against this resource. Please try again.",
+		HTTPStatusCode: http.StatusConflict,
+	},
+	ErrOperationAborted: {
+		Code:           "OperationAborted",
+		Description:    "A conflicting conditional operation is currently in progress against this resource. Try again.",
 		HTTPStatusCode: http.StatusConflict,
 	},
 	ErrNotModified: {
@@ -711,17 +738,17 @@ var errorCodeResponse = map[ErrorCode]APIError{
 
 	// SSE-KMS error responses
 	ErrKMSKeyNotFound: {
-		Code:           "KMSKeyNotFoundException",
+		Code:           "KMS.NotFoundException",
 		Description:    "The specified KMS key does not exist.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrKMSAccessDenied: {
-		Code:           "KMSAccessDeniedException",
+		Code:           "AccessDenied",
 		Description:    "Access denied to the specified KMS key.",
 		HTTPStatusCode: http.StatusForbidden,
 	},
 	ErrKMSDisabled: {
-		Code:           "KMSKeyDisabledException",
+		Code:           "KMS.DisabledException",
 		Description:    "The specified KMS key is disabled.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
@@ -777,6 +804,23 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Code:           "NoSuchPublicAccessBlockConfiguration",
 		Description:    "The public access block configuration was not found",
 		HTTPStatusCode: http.StatusNotFound,
+	},
+
+	ErrMalformedACL: {
+		Code:           "MalformedACLError",
+		Description:    "The XML you provided was not well-formed or did not validate against our published schema.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+
+	ErrAuthorizationHeaderWrongRegion: {
+		Code:           "AuthorizationHeaderMalformed",
+		Description:    "The authorization header is malformed; the region is wrong",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrAuthorizationQueryWrongRegion: {
+		Code:           "AuthorizationQueryParametersError",
+		Description:    "Error parsing the X-Amz-Credential parameter; the region is wrong",
+		HTTPStatusCode: http.StatusBadRequest,
 	},
 }
 

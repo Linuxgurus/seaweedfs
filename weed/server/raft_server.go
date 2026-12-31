@@ -15,6 +15,7 @@ import (
 	transport "github.com/Jille/raft-grpc-transport"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 
@@ -59,12 +60,14 @@ func (s StateMachine) Save() ([]byte, error) {
 	state := topology.MaxVolumeIdCommand{
 		MaxVolumeId: s.topo.GetMaxVolumeId(),
 		TopologyId:  s.topo.GetTopologyId(),
+		StartedAt:   s.topo.GetStartedAt(),
 	}
 	if frozen, frozenAt := s.topo.GrowthFreezeState(); frozen {
 		state.GrowthFrozen = new(bool)
 		*state.GrowthFrozen = true
 		state.GrowthFrozenAt = frozenAt
 	}
+	state.FileIdCeiling = s.topo.FileIdCeiling()
 	glog.V(1).Infof("Save raft state %+v", state)
 	return json.Marshal(state)
 }
@@ -84,6 +87,8 @@ func (s StateMachine) Recovery(data []byte) error {
 	if state.GrowthFrozen != nil {
 		s.topo.SetGrowthFrozen(*state.GrowthFrozen, state.GrowthFrozenAt, state.GrowthUnfreezeFor)
 	}
+	s.topo.SetStartedAt(state.StartedAt)
+	s.topo.RaiseFileIdCeiling(state.FileIdCeiling, "")
 	if err := s.topo.PersistMaxVolumeId(state.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", state.MaxVolumeId, err)
 	}
@@ -109,6 +114,8 @@ func (s *StateMachine) Apply(l *hashicorpRaft.Log) interface{} {
 	if state.GrowthFrozen != nil {
 		s.topo.SetGrowthFrozen(*state.GrowthFrozen, state.GrowthFrozenAt, state.GrowthUnfreezeFor)
 	}
+	s.topo.SetStartedAt(state.StartedAt)
+	s.topo.RaiseFileIdCeiling(state.FileIdCeiling, state.FileIdCeilingBy)
 	if err := s.topo.PersistMaxVolumeId(state.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", state.MaxVolumeId, err)
 	}
@@ -124,7 +131,9 @@ func (s *StateMachine) Snapshot() (hashicorpRaft.FSMSnapshot, error) {
 		TopologyId:     s.topo.GetTopologyId(),
 		GrowthFrozen:   &frozen,
 		GrowthFrozenAt: frozenAt,
+		StartedAt:      s.topo.GetStartedAt(),
 	}
+	state.FileIdCeiling = s.topo.FileIdCeiling()
 	return state, nil
 }
 
@@ -162,7 +171,13 @@ func NewRaftServer(option *RaftServerOption) (*RaftServer, error) {
 	registerMaxVolumeIdCommand()
 
 	var err error
-	transporter := raft.NewGrpcTransporter(option.GrpcDialOption)
+	// gRPC backs off for up to two minutes between dials of a peer that is
+	// down, far longer than the election timeout the peer has once it is back
+	// up to hear from the leader. Dial raft peers every few seconds.
+	transporter := raft.NewGrpcTransporter(option.GrpcDialOption, grpc.WithConnectParams(grpc.ConnectParams{
+		Backoff:           backoff.Config{BaseDelay: time.Second, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 3 * time.Second},
+		MinConnectTimeout: 5 * time.Second,
+	}))
 	glog.V(0).Infof("Starting RaftServer with %v", option.ServerAddr)
 
 	if !option.RaftResumeState {

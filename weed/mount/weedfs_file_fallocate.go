@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -32,6 +33,9 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Fallocate", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	if wfs.shuttingDown.Load() {
+		return fuse.EIO
+	}
 
 	entry := fh.GetEntry().GetEntry()
 	if entry == nil {
@@ -52,18 +56,33 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 		return fuse.EPERM
 	}
 
+	if wfs.option.SSES3CSIWrite || fh.sseStage != nil || fh.GetEntry().sseType() != filer_pb.SSEType_NONE {
+		// Plain zeros after an S3 object's ciphertext corrupt it, and a
+		// staged handle's size is its stage's, as in resizeEntry.
+		return fuse.ENOTSUP
+	}
+
 	glog.V(4).Infof("Fallocate %s fh %d grow to %d", fh.FullPath(), fh.fh, newFileSize)
 
+	// Content inside the entry reads no further than itself: it becomes a
+	// write of the handle's, before the file grows past it.
+	now := time.Now()
+	if err := fh.bufferInlineContent(entry, now.UnixNano()); err != nil {
+		glog.Errorf("%v", err)
+		return writeErrorToFuseStatus(err)
+	}
 	entry.Attributes.FileSize = newFileSize
+	// The size it sets is not a record: the flush is the ordinary one.
+	fh.nonAppendWrite = true
 	// The writes that fill the range will not grow the file, so they charge
 	// nothing; the growth is counted here or the quota never sees it.
 	wfs.AddUncommittedBytes(int64(newFileSize - oldFileSize))
 
-	now := time.Now()
 	entry.Attributes.Mtime = now.Unix()
 	entry.Attributes.MtimeNs = int32(now.Nanosecond())
 	entry.Attributes.Ctime = now.Unix()
 	entry.Attributes.CtimeNs = int32(now.Nanosecond())
+	fh.GetEntry().UpdateEntry(filer.ResetResizedDigest)
 
 	fh.dirtyMetadata = true
 	wfs.invalidateOpenMtimeCache(in.NodeId)

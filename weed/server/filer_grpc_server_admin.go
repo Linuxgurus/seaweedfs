@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -14,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 )
 
@@ -62,9 +64,9 @@ func (fs *FilerServer) statisticsReplication(requested string) string {
 
 // isKnownPingTarget reports whether target is a peer the filer has learned
 // about from its master subscription (other filers, volume servers) or from
-// its own master list. Restricting Ping prevents the RPC from being used as
-// an arbitrary outbound dialer. All lookups are O(1) so the gate adds no
-// noticeable overhead even in large clusters.
+// its own master list, compared by gRPC endpoint since that is what Ping
+// dials. Restricting Ping prevents the RPC from being used as an arbitrary
+// outbound dialer.
 func (fs *FilerServer) isKnownPingTarget(ctx context.Context, target string, targetType string) bool {
 	addr := pb.ServerAddress(target)
 	switch targetType {
@@ -79,25 +81,17 @@ func (fs *FilerServer) isKnownPingTarget(ctx context.Context, target string, tar
 		}
 		return false
 	case cluster.MasterType:
-		key := addr.ToHttpAddress()
+		var masters []pb.ServerAddress
 		if fs.option != nil && fs.option.Masters != nil {
-			if _, ok := fs.option.Masters.GetInstancesAsMap()[string(addr)]; ok {
-				return true
-			}
-			// Fall back to a port-tolerant compare for callers that supply
-			// the http form when masters were registered with grpc suffix.
-			for _, master := range fs.option.Masters.GetInstances() {
-				if master.ToHttpAddress() == key {
-					return true
-				}
-			}
+			masters = fs.option.Masters.GetInstances()
 		}
 		if fs.filer != nil && fs.filer.MasterClient != nil {
-			if _, ok := fs.filer.MasterClient.ListMasterSet()[key]; ok {
-				return true
-			}
+			masters = append(masters, fs.filer.MasterClient.ListCachedMasters()...)
 		}
-		return false
+		grpcAddress := addr.ToGrpcAddress()
+		return slices.ContainsFunc(masters, func(master pb.ServerAddress) bool {
+			return master.ToGrpcAddress() == grpcAddress
+		})
 	}
 	return false
 }
@@ -106,14 +100,16 @@ func (fs *FilerServer) Ping(ctx context.Context, req *filer_pb.PingRequest) (res
 	resp = &filer_pb.PingResponse{
 		StartTimeNs: time.Now().UnixNano(),
 	}
-	// Empty target is a self-liveness probe and stays unauthenticated.
+	// Empty target is a self-liveness probe. In compatibility mode it remains
+	// available without a bearer; require-token enforcement runs before this
+	// handler and rejects tokenless calls.
 	if req.Target != "" && !fs.isKnownPingTarget(ctx, req.Target, req.TargetType) {
 		resp.StopTimeNs = time.Now().UnixNano()
 		return resp, status.Errorf(codes.InvalidArgument, "unknown ping target %s of type %s", req.Target, req.TargetType)
 	}
 	if req.TargetType == cluster.FilerType {
 		pingErr = pb.WithFilerClient(false, 0, pb.ServerAddress(req.Target), fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			pingResp, err := client.Ping(ctx, &filer_pb.PingRequest{})
+			pingResp, err := client.Ping(withCallerAuthContext(ctx), &filer_pb.PingRequest{})
 			if pingResp != nil {
 				resp.RemoteTimeNs = pingResp.StartTimeNs
 			}
@@ -161,6 +157,8 @@ func (fs *FilerServer) GetFilerConfiguration(ctx context.Context, req *filer_pb.
 		FilerGroup:         fs.option.FilerGroup,
 		MajorVersion:       version.MAJOR_VERSION,
 		MinorVersion:       version.MINOR_VERSION,
+		Digest:             util.Digest(),
+		Capabilities:       []string{filer_pb.CapabilityLockRequiredMark, filer_pb.CapabilityAppendConditions, filer_pb.CapabilityRenameNoReplace},
 	}
 
 	glog.V(4).InfofCtx(ctx, "GetFilerConfiguration: %v", t)

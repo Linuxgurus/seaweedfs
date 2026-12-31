@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	nethttp "net/http"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication"
 	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink/filersink"
@@ -63,10 +65,10 @@ func init() {
 	filerBackupOptions.doDeleteFiles = cmdFilerBackup.Flag.Bool("doDeleteFiles", false, "delete files on the destination")
 	filerBackupOptions.debug = cmdFilerBackup.Flag.Bool("debug", false, "debug mode to print out received files")
 	filerBackupOptions.timeAgo = cmdFilerBackup.Flag.Duration("timeAgo", 0, "start time before now. \"300ms\", \"1.5h\" or \"2h45m\". Valid time units are \"ns\", \"us\" (or \"µs\"), \"ms\", \"s\", \"m\", \"h\"")
-	filerBackupOptions.retentionDays = cmdFilerBackup.Flag.Int("retentionDays", 0, "incremental backup retention days")
+	filerBackupOptions.retentionDays = cmdFilerBackup.Flag.Int("retentionDays", 0, "incremental backup retention days (local and filer sinks only)")
 	filerBackupOptions.disableErrorRetry = cmdFilerBackup.Flag.Bool("disableErrorRetry", false, "disables errors retry, only logs will print")
 	filerBackupOptions.ignore404Error = cmdFilerBackup.Flag.Bool("ignore404Error", true, "ignore 404 errors from filer")
-	filerBackupOptions.initialSnapshot = cmdFilerBackup.Flag.Bool("initialSnapshot", false, "before subscribing to metadata updates, walk the live filer tree under -filerPath and seed the destination, then subscribe from the walk-start timestamp so concurrent changes are still captured. Runs on every start when -timeAgo is 0 and overwrites the saved checkpoint, so it also re-seeds a reinitialized destination. Remove it once the backup is caught up, otherwise it re-walks the whole tree on each restart.")
+	filerBackupOptions.initialSnapshot = cmdFilerBackup.Flag.Bool("initialSnapshot", false, "before subscribing to metadata updates, walk the live filer tree under -filerPath and seed the destination, then subscribe from the walk-start timestamp so concurrent changes are still captured. Runs on every start when -timeAgo is 0 and overwrites the saved checkpoint, so it also re-seeds a reinitialized destination. Remove it once the backup is caught up, otherwise it re-walks the whole tree on each restart. A fresh sync with no checkpoint walks the tree without this flag.")
 	filerBackupOptions.concurrency = cmdFilerBackup.Flag.Int("concurrency", DefaultConcurrencyLimit, "the maximum number of files that will be backed up concurrently.")
 	filerBackupOptions.s3FlattenVersions = cmdFilerBackup.Flag.Bool("s3.flattenVersions", false, "mirror the current S3 view of versioned buckets: under each <key>.versions directory only the latest version is written to <key>, a latest delete marker or the removal of the last version deletes <key> when -doDeleteFiles is set, and version files are not mirrored individually")
 }
@@ -80,13 +82,12 @@ var cmdFilerBackup = &Command{
 	and write to the destination. This is to replace filer.replicate command since additional message queue is not needed.
 
 	If restarted and "-timeAgo" is not set, the synchronization will resume from the previous checkpoints, persisted every minute.
-	A fresh sync will start from the earliest metadata logs.
+	A fresh sync, with no checkpoint and no "-timeAgo", walks the live filer tree first and seeds the destination with
+	the current tree, then subscribes from one minute before the walk started, a margin for clock skew. Entries deleted
+	before that point are therefore not recreated, even though deletes are skipped unless "-doDeleteFiles" is set.
 
-	On a fresh sync the metadata event log only re-materializes files that still exist on the source; entries that were
-	created and later deleted are replayed as a create-then-delete pair and therefore never appear on the destination.
-	Pass "-initialSnapshot" to walk the live filer tree first and seed the destination with the current tree, then
-	subscribe from the walk-start timestamp. This also re-seeds a reinitialized destination: it overwrites the saved
-	checkpoint and re-walks on every start, so remove it once the backup is caught up.
+	Pass "-initialSnapshot" to re-seed a reinitialized destination: it overwrites the saved checkpoint and re-walks on
+	every start, so remove it once the backup is caught up.
 
 `,
 }
@@ -108,7 +109,7 @@ func runFilerBackup(cmd *Command, args []string) bool {
 	grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.client")
 
 	clientId := util.RandomInt32()
-	var clientEpoch int32
+	var clientEpoch int64
 	var resumeTsNs int64
 
 	for {
@@ -126,7 +127,7 @@ const (
 	BackupKeyPrefix = "backup."
 )
 
-func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOptions, reExcludeFileName *regexp.Regexp, excludeFileNames []*wildcard.WildcardMatcher, excludePathPatterns []*wildcard.WildcardMatcher, clientId int32, clientEpoch int32, resumeTsNs int64) (int64, error) {
+func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOptions, reExcludeFileName *regexp.Regexp, excludeFileNames []*wildcard.WildcardMatcher, excludePathPatterns []*wildcard.WildcardMatcher, clientId int32, clientEpoch int64, resumeTsNs int64) (int64, error) {
 
 	// find data sink
 	dataSink := findSink(util.GetViper())
@@ -156,14 +157,17 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 			// snapshot below sets the start point; no checkpoint read needed
 			glog.V(0).Infof("initialSnapshot requested — walking live tree before subscribing")
 		} else {
-			lastOffsetTsNs, err := getOffsetWithFallback(grpcDialOption, sourceFiler, BackupKeyPrefix, sinkId, BackupKeyPrefix, legacySinkId)
+			lastOffsetTsNs, err := getOffsetWithFallback(grpcDialOption, sourceFiler, security.FilerAdminToken, BackupKeyPrefix, sinkId, BackupKeyPrefix, legacySinkId)
 			if err != nil {
 				return 0, fmt.Errorf("read backup offset: %w", err)
 			} else if lastOffsetTsNs > 0 {
 				startFrom = time.Unix(0, lastOffsetTsNs)
 				glog.V(0).Infof("resuming from %v", startFrom)
 			} else {
-				glog.V(0).Infof("starting from %v (no prior checkpoint)", startFrom)
+				// Replaying the log from the epoch skips deletes unless
+				// -doDeleteFiles is set, bringing back removed entries.
+				runSnapshot = true
+				glog.V(0).Infof("no prior checkpoint — walking live tree before subscribing")
 			}
 		}
 	} else {
@@ -180,11 +184,23 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 		*backupOption.proxyByFiler); err != nil {
 		return resumeTsNs, fmt.Errorf("filersource initialization failed: %v", err)
 	}
+	filerSource.SetFilerTokenSource(security.FilerAdminToken)
+	dataSink.SetSourceFiler(filerSource)
+	if tokenSink, ok := dataSink.(interface {
+		SetFilerTokenSource(security.FilerTokenSource)
+	}); ok {
+		tokenSink.SetFilerTokenSource(security.FilerAdminToken)
+	}
 
 	if err := repl_util.InitializeSSEForReplication(filerSource); err != nil {
 		return resumeTsNs, fmt.Errorf("SSE initialization failed: %v", err)
 	}
-	dataSink.SetSourceFiler(filerSource)
+	if err := replication.CheckSinkDigest(filerSource.GrpcAddress(), filerSource.Digest, dataSink); err != nil {
+		if replication.IsDigestMismatch(err) {
+			glog.Exitf("%v", err)
+		}
+		return resumeTsNs, err
+	}
 
 	var flattener *s3VersionFlattener
 	if *backupOption.s3FlattenVersions {
@@ -206,14 +222,14 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 	// the walk. The watermark overwrites any stale checkpoint, re-seeding a wiped
 	// destination.
 	if runSnapshot {
-		snapshotTsNs, err := runInitialSnapshot(sourceFiler.ToGrpcAddress(), filerSource, sourcePath, targetPath, excludePaths, reExcludeFileName, excludeFileNames, excludePathPatterns, dataSink, *backupOption.ignore404Error, flattener)
+		snapshotTsNs, err := runInitialSnapshot(sourceFiler.ToGrpcAddress(), filerSource, sourcePath, targetPath, excludePaths, reExcludeFileName, excludeFileNames, excludePathPatterns, dataSink, *backupOption.ignore404Error, *backupOption.disableErrorRetry, flattener)
 		if err != nil {
 			return 0, fmt.Errorf("initial snapshot: %w", err)
 		}
 		// The walk can take hours on large trees; retry the tiny KV write a
 		// handful of times before giving up so a flaky filer KV doesn't force
 		// the whole walk to repeat on the next retry loop iteration.
-		if err := persistSnapshotOffset(grpcDialOption, sourceFiler, sinkId, snapshotTsNs); err != nil {
+		if err := persistSnapshotOffset(grpcDialOption, sourceFiler, sinkId, snapshotTsNs, security.FilerAdminToken); err != nil {
 			glog.Errorf("initialSnapshot: FAILED to persist offset %d for sinkId %d after retries: %v — the next retry will redo the full walk", snapshotTsNs, sinkId, err)
 			return 0, fmt.Errorf("persist initial snapshot offset: %w", err)
 		}
@@ -293,7 +309,7 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 		defer ticker.Stop()
 		persist := func() {
 			if ts := resumeTsNsFor(processor); ts != lastPersistedTsNs.Load() {
-				if err := setOffset(grpcDialOption, sourceFiler, BackupKeyPrefix, sinkId, ts); err == nil {
+				if err := setOffset(grpcDialOption, sourceFiler, security.FilerAdminToken, BackupKeyPrefix, sinkId, ts); err == nil {
 					lastPersistedTsNs.Store(ts)
 				} else {
 					glog.Warningf("persist backup offset: %v", err)
@@ -327,15 +343,7 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 	})
 
 	if dataSink.IsIncremental() && *filerBackupOptions.retentionDays > 0 {
-		go func() {
-			for {
-				now := time.Now()
-				time.Sleep(time.Hour * 24)
-				key := util.Join(targetPath, now.Add(-1*time.Hour*24*time.Duration(*filerBackupOptions.retentionDays)).Format("2006-01-02"))
-				_ = dataSink.DeleteEntry(util.Join(targetPath, key), true, true, nil)
-				glog.V(0).Infof("incremental backup delete directory:%s", key)
-			}
-		}()
+		startIncrementalBackupRetention(dataSink, targetPath, *filerBackupOptions.retentionDays)
 	}
 
 	prefix := sourcePath
@@ -359,6 +367,7 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 		StartTsNs:              startFrom.UnixNano(),
 		StopTsNs:               0,
 		EventErrorType:         eventErrorType,
+		FilerTokenSource:       security.FilerAdminToken,
 		GetResumeTsNs: func() int64 {
 			return resumeTsNsFor(processor)
 		},
@@ -437,14 +446,18 @@ func isIgnorable404(err error) bool {
 	if errors.Is(err, http.ErrNotFound) {
 		return true
 	}
-	return strings.Contains(err.Error(), ignorable404ErrString)
+	// Local filesystem errors include user-controlled paths. A name can
+	// contain the same text as an unwrapped source status or lookup error.
+	var pathErr *os.PathError
+	return !errors.As(err, &pathErr) && strings.Contains(err.Error(), ignorable404ErrString)
 }
 
 // isSourceLookupError reports whether err is a source volume-lookup failure.
 // The same strings cover a transient race and a permanently gone volume, so
 // the caller must consult the live source to pick skip or retry.
 func isSourceLookupError(err error) bool {
-	if err == nil {
+	var pathErr *os.PathError
+	if err == nil || errors.As(err, &pathErr) {
 		return false
 	}
 	errStr := err.Error()
@@ -480,12 +493,16 @@ func eventSupersessionProbe(resp *filer_pb.SubscribeMetadataResponse) (util.Full
 // errors. Losing this write forces a full re-walk on the next retry loop
 // iteration, so a small retry budget here is far cheaper than paying the
 // walk cost again on a large tree.
-func persistSnapshotOffset(grpcDialOption grpc.DialOption, sourceFiler pb.ServerAddress, sinkId int32, tsNs int64) error {
+func persistSnapshotOffset(grpcDialOption grpc.DialOption, sourceFiler pb.ServerAddress, sinkId int32, tsNs int64, tokenSource ...security.FilerTokenSource) error {
 	const attempts = 4
 	backoff := 500 * time.Millisecond
+	var source security.FilerTokenSource
+	if len(tokenSource) > 0 {
+		source = tokenSource[0]
+	}
 	var lastErr error
 	for i := 1; i <= attempts; i++ {
-		if err := setOffset(grpcDialOption, sourceFiler, BackupKeyPrefix, sinkId, tsNs); err == nil {
+		if err := setOffset(grpcDialOption, sourceFiler, source, BackupKeyPrefix, sinkId, tsNs); err == nil {
 			return nil
 		} else {
 			lastErr = err
@@ -525,6 +542,7 @@ func runInitialSnapshot(
 	excludePathPatterns []*wildcard.WildcardMatcher,
 	dataSink sink.ReplicationSink,
 	ignore404Error bool,
+	disableErrorRetry bool,
 	flattener *s3VersionFlattener,
 ) (int64, error) {
 	// Metadata events are stamped server-side, so the backup host clock may be
@@ -554,7 +572,8 @@ func runInitialSnapshot(
 		// still gets seeded (only its children would be skipped by the parent
 		// check).
 		if parent == filer.SystemLogDir || strings.HasPrefix(parent, filer.SystemLogDir+"/") ||
-			source == filer.SystemLogDir || strings.HasPrefix(source, filer.SystemLogDir+"/") {
+			source == filer.SystemLogDir || strings.HasPrefix(source, filer.SystemLogDir+"/") ||
+			isSyncCursor(sourceKey) || isMultipartUploadDir(parent+"/") {
 			return nil
 		}
 		if matchesExcludePath(parent, excludePaths) || matchesExcludePath(source, excludePaths) {
@@ -586,6 +605,10 @@ func runInitialSnapshot(
 						return nil
 					}
 				}
+				if err != nil && disableErrorRetry {
+					glog.Errorf("initialSnapshot: seed %s: %v", sourceKey, err)
+					return nil
+				}
 				return err
 			}
 		}
@@ -608,6 +631,10 @@ func runInitialSnapshot(
 					glog.V(0).Infof("initialSnapshot: source superseded %s mid-walk, skip it: %s", sourceKey, err.Error())
 					return nil
 				}
+			}
+			if disableErrorRetry {
+				glog.Errorf("initialSnapshot: seed %s: %v", targetKey, err)
+				return nil
 			}
 			return fmt.Errorf("seed %s: %w", targetKey, err)
 		}

@@ -18,12 +18,49 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 )
+
+type fsckIndexMaster struct {
+	fakeDiscoveryServer
+	topology *master_pb.TopologyInfo
+}
+
+func (m *fsckIndexMaster) VolumeList(context.Context, *master_pb.VolumeListRequest) (*master_pb.VolumeListResponse, error) {
+	return &master_pb.VolumeListResponse{TopologyInfo: m.topology}, nil
+}
+
+// Run with -race to catch collectors sharing the command's error variable.
+func TestVolumeFsckConcurrentIndexCollectionError(t *testing.T) {
+	failed := &trimTestVolumeServer{}
+	failed.gone.Store(true)
+	badNode := startConfigureReplicationTestVolumeServer(t, failed, 7)
+	var sentIndex atomic.Bool
+	healthy := &trimTestVolumeServer{afterIndex: func() { sentIndex.Store(true) }}
+	goodNode := startConfigureReplicationTestVolumeServer(t, healthy, 8)
+	_, topology := configureReplicationTestEnv(badNode, goodNode)
+	master := &fsckIndexMaster{topology: topology}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	env, cancel := discoveryEnv(master.leader, 3*time.Second)
+	defer cancel()
+	env.SetNoLock(true)
+	env.option.FilerAddress = newFsDuTestCommandEnv(t, newFsDuTestFilerServer()).FilerAddress()
+
+	err := (&commandVolumeFsck{}).Do(nil, env, io.Discard)
+	if !sentIndex.Load() {
+		t.Fatal("volume 8 did not send its index")
+	}
+	if err == nil || !strings.Contains(err.Error(), "volume 7 on "+badNode.Id) || !strings.Contains(err.Error(), "volume not found") {
+		t.Fatalf("expected the index error from volume 7 on %s, got %v", badNode.Id, err)
+	}
+}
 
 func TestVolumeFsckCanPurgeDirectory(t *testing.T) {
 	testCases := []struct {
@@ -86,6 +123,18 @@ type stubFilerServer struct {
 	entries            map[string]*filer_pb.Entry
 	writtenAfterLookup map[string]bool
 	deleted            []string
+	// volumeUrls locates volumes for LookupVolume; other volumes are not found.
+	volumeUrls map[string]string
+}
+
+func (s *stubFilerServer) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	resp := &filer_pb.LookupVolumeResponse{LocationsMap: make(map[string]*filer_pb.Locations)}
+	for _, vid := range req.VolumeIds {
+		if url, found := s.volumeUrls[vid]; found {
+			resp.LocationsMap[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: url, PublicUrl: url}}}
+		}
+	}
+	return resp, nil
 }
 
 func (s *stubFilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -167,10 +216,38 @@ func startStubFiler(t *testing.T, stub *stubFilerServer) *CommandEnv {
 	filer_pb.RegisterSeaweedFilerServer(srv, stub)
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
-	return &CommandEnv{option: &ShellOptions{
-		FilerAddress:   pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", lis.Addr().(*net.TCPAddr).Port)),
-		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
-	}}
+	pb.InvalidateGrpcConnection(lis.Addr().String())
+	return &CommandEnv{
+		option: &ShellOptions{
+			FilerAddress:   pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", lis.Addr().(*net.TCPAddr).Port)),
+			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+		MasterClient: wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", "shell", "", "", "", pb.ServerDiscovery{}),
+	}
+}
+
+// startStubManifestVolume serves each manifest's chunks as its blob and returns
+// the server's address, for a stubFilerServer's volumeUrls.
+func startStubManifestVolume(t *testing.T, manifests map[*filer_pb.FileChunk][]*filer_pb.FileChunk) string {
+	t.Helper()
+	blobs := make(map[string][]byte, len(manifests))
+	for manifest, held := range manifests {
+		blob, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: held})
+		if err != nil {
+			t.Fatalf("marshal manifest: %v", err)
+		}
+		blobs["/"+manifest.GetFileIdString()] = blob
+	}
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		blob, found := blobs[r.URL.Path]
+		if !found {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write(blob)
+	}))
+	t.Cleanup(volume.Close)
+	return strings.TrimPrefix(volume.URL, "http://")
 }
 
 func TestVolumeFsckPurgeEmptyDirectories(t *testing.T) {

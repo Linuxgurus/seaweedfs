@@ -75,6 +75,9 @@ message DiskTag {
   // Physical disk descriptor, reported for every location including empty ones.
   string type = 3;
   int64 max_volume_count = 4;
+  // capacity of the filesystem holding this disk, in bytes (0 if unknown)
+  uint64 total_bytes = 6;
+  uint64 free_bytes = 7;
 }
 
 message Heartbeat {
@@ -149,6 +152,11 @@ message HeartbeatResponse {
   // The leader's cluster identity; a different value reported back later
   // means the master's state was rebuilt.
   string topology_id = 11;
+  // While it leads, the master sends a response on the stream at least this
+  // often (milliseconds), however long it takes over a heartbeat, so a server
+  // that hears nothing for a few of these can take the master as gone and
+  // look for the leader. Older masters leave it zero.
+  uint32 pulse_period_ms = 12;
 }
 
 message VolumeInformationMessage {
@@ -246,6 +254,12 @@ message KeepConnectedRequest {
   // it is not enabled. Advertised so the admin server can scrape it without
   // exposing metrics on the client-facing service port.
   uint32 metrics_port = 9;
+  // Port an S3 gateway serves its Lance Namespace on, or 0 when it serves none.
+  uint32 lance_port = 10;
+  // URL an S3 gateway serves the S3 API on, or empty when it advertises none.
+  string s3_endpoint = 11;
+  // Whether the Lance Namespace port speaks HTTPS.
+  bool lance_tls = 12;
 }
 
 message VolumeLocation {
@@ -261,6 +275,9 @@ message VolumeLocation {
   repeated uint32 remote_vids = 10;
   repeated uint32 read_only_vids = 11;
   repeated uint32 read_only_can_delete_vids = 12;
+  // volumes the master stopped or resumed assigning writes to
+  repeated uint32 unwritable_vids = 13;
+  repeated uint32 writable_vids = 14;
 }
 
 message ClusterNodeUpdate {
@@ -297,6 +314,9 @@ message LookupVolumeResponse {
     repeated Location locations = 2;
     string error = 3;
     string auth = 4;
+    // > 0 when the volume was grown degraded: a write needs this many
+    // writable copies instead of its replica placement's copy count.
+    uint32 min_writable_copies = 5;
   }
   repeated VolumeIdLocation volume_id_locations = 1;
 }
@@ -439,12 +459,18 @@ message DiskInfo {
   // physical disk capacity in bytes, from the underlying filesystem (0 if unknown)
   uint64 disk_total_bytes = 12;
   uint64 disk_free_bytes = 13;
+  // The same per physical disk of this type, keyed by disk id. Empty when the
+  // volume server only reports the sum; a disk of unknown capacity is left out.
+  map<uint32, uint64> disk_total_bytes_by_disk = 14;
+  map<uint32, uint64> disk_free_bytes_by_disk = 15;
 }
 message DataNodeInfo {
   string id = 1;
   map<string, DiskInfo> diskInfos = 2;
   uint32 grpc_port = 3;
+  int64 last_heartbeat_ns = 5;
   string address = 4; // ip:port for connecting to the volume server
+  bool maintenance = 6; // the volume server refuses new data while set
 }
 message RackInfo {
   string id = 1;
@@ -460,6 +486,8 @@ message TopologyInfo {
   string id = 1;
   repeated DataCenterInfo data_center_infos = 2;
   map<string, DiskInfo> diskInfos = 3;
+  // The cluster's persisted UUID, the same value as topology_id in heartbeats.
+  string topology_id = 4;
 }
 message VolumeListRequest {
   // Empty and zero take everything. Only the volumes and ec shards listed
@@ -542,6 +570,8 @@ message VolumeMarkReadonlyRequest {
   uint32 ttl = 8;
   string disk_type = 9;
   bool is_readonly = 10;
+  // set with is_readonly: whether the mark still takes deletes
+  optional bool can_delete = 11;
 }
 message VolumeMarkReadonlyResponse {
 }
@@ -571,8 +601,11 @@ message ListClusterNodesResponse {
     string address = 1;
     string version = 2;
     int64 created_at_ns = 4;
+    uint32 lance_port = 7;
+    string s3_endpoint = 8;
     string data_center = 5;
     string rack = 6;
+    bool lance_tls = 9;
   }
   repeated ClusterNode cluster_nodes = 1;
 }

@@ -199,7 +199,7 @@ func TestUpdateViewRejectsLostUpdate(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, code, "%+v", resp)
 	assert.Equal(t, ErrCodeConflict, resp.Type, "%+v", resp)
 	got := &GetViewResponse{}
-	require.NoError(t, m.Execute(context.Background(), NewManagerClient(fs.Client), "GetView", getViewRequest(t, "v"), got, ""))
+	require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "GetView", getViewRequest(t, "v"), got, ""))
 	assert.Equal(t, updateViewRequest(t, token, "v2-winner").MetadataLocation, got.MetadataLocation, "the first update must survive")
 }
 
@@ -494,10 +494,10 @@ func TestCreateRefusedBeforeWritingIntoAReplacedNamespace(t *testing.T) {
 			requireOK(t, m, fs, "CreateNamespace", createNamespaceNsRequest(t))
 			bucketPath := GetTableBucketPath(renameTestBucket)
 			recreated := recreatedNamespace(t, "ns")
-			// The create reads the namespace record three times before it writes: for
-			// its metadata, for its policy, and for the early check. The namespace is
-			// replaced as the third read starts.
-			const earlyCheck = 3
+			// The create reads the namespace record for its metadata and policy
+			// with one lookup, and once more for the early check, before it
+			// writes. The namespace is replaced as the early check starts.
+			earlyCheck := 2
 			reads := 0
 			fs.OnLookup = func(dir, name string) {
 				if dir != bucketPath || name != "ns" {

@@ -44,6 +44,7 @@ type TrackedJob struct {
 	RequestID          string                 `json:"request_id"`
 	WorkerID           string                 `json:"worker_id"`
 	DedupeKey          string                 `json:"dedupe_key,omitempty"`
+	VolumeID           uint32                 `json:"volume_id,omitempty"`
 	Summary            string                 `json:"summary,omitempty"`
 	Detail             string                 `json:"detail,omitempty"`
 	Parameters         map[string]interface{} `json:"parameters,omitempty"`
@@ -89,6 +90,7 @@ type SchedulerJobTypeState struct {
 	DetectionInFlight             bool       `json:"detection_in_flight"`
 	NextDetectionAt               *time.Time `json:"next_detection_at,omitempty"`
 	DetectionIntervalMinutes      int32      `json:"detection_interval_minutes,omitempty"`
+	DetectionIntervalSeconds      int32      `json:"detection_interval_seconds,omitempty"`
 	DetectionTimeoutSeconds       int32      `json:"detection_timeout_seconds,omitempty"`
 	ExecutionTimeoutSeconds       int32      `json:"execution_timeout_seconds,omitempty"`
 	JobTypeMaxRuntimeSeconds      int32      `json:"job_type_max_runtime_seconds,omitempty"`

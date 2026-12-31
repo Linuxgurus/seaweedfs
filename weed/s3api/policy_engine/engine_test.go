@@ -991,6 +991,7 @@ func TestRequestObjectTagCondition(t *testing.T) {
 		{"header is ignored on a multipart copy that replaces tags", "", "?partNumber=1&uploadId=x", replaceHeaders, "department=engineering", PolicyResultIndeterminate},
 		{"header counts on a copy with a lone partNumber", "", "?partNumber=1", replaceHeaders, "department=engineering", PolicyResultAllow},
 		{"header counts on a multipart create", "POST", "?uploads", nil, "department=engineering", PolicyResultAllow},
+		{"header counts on a mount SSE-S3 write", "POST", "?weed-mount-sse-s3=tenant-a", nil, "department=engineering", PolicyResultAllow},
 		{"header is ignored on a part upload", "", "?partNumber=1&uploadId=x", nil, "department=engineering", PolicyResultIndeterminate},
 		{"header is ignored on multipart completion", "POST", "?uploadId=x", nil, "department=engineering", PolicyResultIndeterminate},
 		{"header is ignored on a directory marker", "", "/", nil, "department=engineering", PolicyResultIndeterminate},
@@ -1466,4 +1467,22 @@ func TestMultipartUploadInheritsPutObjectPermission(t *testing.T) {
 			t.Error("s3:PutObject should NOT implicitly allow s3:DeleteObject")
 		}
 	})
+}
+
+func TestRequestConditionValuesReportExistingObjectTags(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/bucket/key", nil)
+	if _, found := RequestConditionValues(r)[ExistingObjectTagPrefix+"ScanStatus"]; found {
+		t.Fatal("existing object tag reported without an entry")
+	}
+	r = r.WithContext(WithExistingObjectTags(r.Context(), map[string][]byte{
+		s3_constants.AmzObjectTaggingPrefix + "ScanStatus": []byte("CLEAN"),
+		s3_constants.AmzUserMetaPrefix + "Other":           []byte("x"),
+	}))
+	values := RequestConditionValues(r)
+	if got := values[ExistingObjectTagPrefix+"ScanStatus"]; len(got) != 1 || got[0] != "CLEAN" {
+		t.Errorf("s3:ExistingObjectTag/ScanStatus = %v, want [CLEAN]", got)
+	}
+	if _, found := values[ExistingObjectTagPrefix+"Other"]; found {
+		t.Error("user metadata reported as an object tag")
+	}
 }

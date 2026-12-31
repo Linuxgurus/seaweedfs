@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -228,28 +229,34 @@ func TestTableLifecycle(t *testing.T) {
 	}
 }
 
-// Repointing a registered name at another dataset must not take the dataset it
-// used to name with it.
+// Repointing a registered name at another dataset (Overwrite) would move its
+// root: the dataset it named would be left to no catalog record, and the next
+// table placed there could take it. The catalog refuses the move (400) and keeps
+// the old dataset where it is; an Overwrite at the table's own location works.
 func TestRegisterOverwriteKeepsTheOldDataset(t *testing.T) {
 	h := newTestHarness(t)
 	h.createBucket(t, "analytics", s3tables.FormatLance)
 	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
-	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK)
-	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$current/declare", `{}`, http.StatusOK)
+	declared := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK))
+	current := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$current/declare", `{}`, http.StatusOK))
 
 	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/register",
-		`{"location":"s3://analytics/sales/current","mode":"Overwrite"}`, http.StatusConflict)
+		`{"location":"`+current.Location+`","mode":"Overwrite"}`, http.StatusBadRequest)
 	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/register",
-		`{"location":"s3://analytics/sales/archive","mode":"Overwrite"}`, http.StatusOK)
+		`{"location":"s3://analytics/sales/archive","mode":"Overwrite"}`, http.StatusBadRequest)
 
 	described := decode[DescribeTableResponse](t,
 		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/describe", `{}`, http.StatusOK))
-	if described.Location != "s3://analytics/sales/archive" {
-		t.Fatalf("location after repointing = %q", described.Location)
+	if described.Location != declared.Location {
+		t.Fatalf("location after a refused repoint = %q, want %q", described.Location, declared.Location)
 	}
 	if h.filer.Get(s3tables.GetNamespacePath("analytics", "sales"), "orders") == nil {
-		t.Fatal("repointing deleted the dataset the name used to hold")
+		t.Fatal("a refused repoint deleted the dataset the name holds")
 	}
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/register",
+		`{"location":"`+declared.Location+`","mode":"Overwrite"}`, http.StatusOK)
 }
 
 // A required list field answers empty rather than null, which a generated
@@ -341,7 +348,7 @@ func TestIcebergTablesAreInvisible(t *testing.T) {
 
 	manager := h.admin
 	var created s3tables.CreateTableResponse
-	err := manager.Execute(t.Context(), s3tables.NewManagerClient(h.filer.Client), "CreateTable", &s3tables.CreateTableRequest{
+	err := manager.Execute(s3tables.WithCatalogAssignedLocation(t.Context()), s3tables.NewManagerClient(h.filer.Client), "CreateTable", &s3tables.CreateTableRequest{
 		TableBucketARN:   h.bucketARN(t, "analytics"),
 		Namespace:        []string{"sales"},
 		Name:             "ledger",
@@ -524,17 +531,18 @@ func TestDeregisterAndReregisterNeedUpdateTable(t *testing.T) {
 		t.Fatal("a refused register brought the table back")
 	}
 
-	// Without GetTable the table looks absent, but CreateTable still returns it.
+	// Without GetTable the table looks absent; CreateTable of a name that exists
+	// answers 409 to a caller who may not read it (it returns nothing about the
+	// table), so the register stops there and the table stays deregistered.
 	blindServer := NewServer(s3tables.NewManagerClient(h.filer.Client), createOnlyAuthenticator{noRead: true})
 	blindServer.SetCredentialVendor(recordingVendor{})
 	blindRouter := mux.NewRouter().SkipClean(true)
 	blindServer.RegisterRoutes(blindRouter)
 	blind := &testHarness{router: blindRouter, filer: h.filer, admin: h.admin, server: blindServer}
 
-	blind.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$theirs/register", `{"location":"s3://lnc/ns/theirs"}`, http.StatusNotFound)
-	if got := blind.vendedKey(t, "/v1/table/lnc$ns$theirs/declare", ""); got == "read-write" {
-		t.Error("a declare that found an unreadable table vended write credentials")
-	}
+	blind.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$theirs/register", `{"location":"s3://lnc/ns/theirs"}`, http.StatusConflict)
+	// a declare that finds an unreadable table vends nothing: 409, no credentials
+	blind.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$theirs/declare", `{}`, http.StatusConflict)
 	if h.filer.Get("/buckets/lnc/ns/theirs", deregisteredMarker) == nil {
 		t.Fatal("a caller without GetTable brought the table back")
 	}
@@ -599,4 +607,245 @@ func TestDescribeTableInternalVendsWriteForTheVectorNamespace(t *testing.T) {
 			t.Errorf("%v: vended %q, want %q", tc.id, got, tc.want)
 		}
 	}
+}
+
+// A declare may restate the dataset's own name path; any other location is refused.
+func TestDeclareTakesOnlyItsNamePath(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$other/declare", `{"location":"s3://analytics/sales/elsewhere"}`, http.StatusBadRequest)
+	declared := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{"location":"s3://analytics/sales/orders/"}`, http.StatusOK))
+	if declared.Location != "s3://analytics/sales/orders" {
+		t.Fatalf("declared location = %q", declared.Location)
+	}
+}
+
+// actionsAuthenticator authenticates every request as name, holding actions.
+type actionsAuthenticator struct {
+	name    string
+	actions []string
+}
+
+func (a actionsAuthenticator) AuthenticateRequest(*http.Request) (string, interface{}, s3err.ErrorCode) {
+	return a.name, &struct {
+		Name    string
+		Actions []string
+	}{Name: a.name, Actions: a.actions}, s3err.ErrNone
+}
+
+func (actionsAuthenticator) DefaultAllow() bool { return false }
+
+func (actionsAuthenticator) AuthEnabled() bool { return true }
+
+// A register points a name at a dataset that exists: a location holding no
+// Lance dataset (nothing there, or a dropped table's root, which its drop
+// emptied) is refused, so a register never claims a location in the
+// catalog's stead; a location holding one (_versions/) registers.
+func TestRegisterNeedsALanceDataset(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$empty/register", `{"location":"s3://analytics/sales/a"}`, http.StatusBadRequest)
+	// a caller who may not create there learns nothing about the location
+	server := NewServer(s3tables.NewManagerClient(h.filer.Client), actionsAuthenticator{name: "nobody", actions: []string{"s3tables:GetTable"}})
+	router := mux.NewRouter().SkipClean(true)
+	server.RegisterRoutes(router)
+	nobody := &testHarness{router: router, filer: h.filer, admin: h.admin, server: server}
+	if r := nobody.do(t, http.MethodPost, "/v1/table/analytics$sales$empty/register", `{"location":"s3://analytics/sales/a"}`); r.Code != http.StatusForbidden {
+		t.Errorf("register by a caller who may not create: %d (%s), want 403", r.Code, r.Body.String())
+	}
+
+	declared := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK))
+	dir := "/buckets/" + strings.TrimPrefix(declared.Location, "s3://")
+	if h.filer.Get(path.Dir(dir), path.Base(dir)) == nil { // a declare at the name path made it already
+		h.filer.Put(path.Dir(dir), path.Base(dir), nil)
+	}
+	h.filer.Put(dir, versionsDir, nil)
+	h.filer.PutFile(dir+"/"+versionsDir, "1.manifest", time.Now())
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/drop", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$dropped/register", `{"location":"`+declared.Location+`"}`, http.StatusBadRequest)
+
+	// a location in another namespace is refused alike whether a dataset is
+	// there or not: the register is no probe of other namespaces
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$secret/create", `{}`, http.StatusOK)
+	h.filer.Put("/buckets/analytics/secret", "ledger", nil)
+	h.filer.Put("/buckets/analytics/secret/ledger", versionsDir, nil)
+	h.filer.PutFile("/buckets/analytics/secret/ledger/"+versionsDir, "1.manifest", time.Now())
+	existing := h.do(t, http.MethodPost, "/v1/table/analytics$sales$probe/register", `{"location":"s3://analytics/secret/ledger"}`)
+	absent := h.do(t, http.MethodPost, "/v1/table/analytics$sales$probe/register", `{"location":"s3://analytics/secret/nothing"}`)
+	if existing.Code < 400 || existing.Code != absent.Code || existing.Body.String() != absent.Body.String() {
+		t.Errorf("register at another namespace's dataset: %d %s; at an absent path there: %d %s; want one refusal",
+			existing.Code, existing.Body.String(), absent.Code, absent.Body.String())
+	}
+
+	// a file named _versions is no dataset
+	h.filer.Put("/buckets/analytics/sales", "flat", nil)
+	h.filer.PutFile("/buckets/analytics/sales/flat", versionsDir, time.Now())
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$flat/register", `{"location":"s3://analytics/sales/flat"}`, http.StatusBadRequest)
+
+	// positive control: a dataset written there registers
+	h.filer.Put("/buckets/analytics/sales", "imported", nil)
+	h.filer.Put("/buckets/analytics/sales/imported", versionsDir, nil)
+	h.filer.PutFile("/buckets/analytics/sales/imported/"+versionsDir, "1.manifest", time.Now())
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$imported/register", `{"location":"s3://analytics/sales/imported"}`, http.StatusOK)
+}
+
+// A register of a name that already has a record answers for that record,
+// whatever the location it names holds.
+func TestRegisterOfAnExistingName(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", "")
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+	if err := h.admin.Execute(s3tables.WithCatalogAssignedLocation(t.Context()), s3tables.NewManagerClient(h.filer.Client), "CreateTable", &s3tables.CreateTableRequest{
+		TableBucketARN:   h.bucketARN(t, "analytics"),
+		Namespace:        []string{"sales"},
+		Name:             "ledger",
+		Format:           s3tables.FormatIceberg,
+		MetadataLocation: "s3://analytics/sales/ledger/metadata/v1.metadata.json",
+	}, &s3tables.CreateTableResponse{}, ""); err != nil {
+		t.Fatalf("create iceberg table: %v", err)
+	}
+	declared := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK))
+
+	t.Run("another format", func(t *testing.T) {
+		recorder := h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$ledger/register", `{"location":"s3://analytics/sales/nothing"}`, http.StatusConflict)
+		if got := decode[errorResponse](t, recorder); got.Code != codeTableAlreadyExists {
+			t.Fatalf("error code = %d, want %d", got.Code, codeTableAlreadyExists)
+		}
+	})
+	t.Run("a caller who may only create", func(t *testing.T) {
+		server := NewServer(s3tables.NewManagerClient(h.filer.Client), actionsAuthenticator{name: "creator", actions: []string{"s3tables:CreateTable"}})
+		router := mux.NewRouter().SkipClean(true)
+		server.RegisterRoutes(router)
+		creator := &testHarness{router: router, filer: h.filer, admin: h.admin, server: server}
+		for _, location := range []string{"s3://analytics/sales/ledger", "s3://analytics/sales/nothing", declared.Location} {
+			recorder := creator.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/register", `{"location":"`+location+`"}`, http.StatusConflict)
+			if got := decode[errorResponse](t, recorder); got.Code != codeTableAlreadyExists {
+				t.Fatalf("%s: error code = %d, want %d", location, got.Code, codeTableAlreadyExists)
+			}
+		}
+	})
+}
+
+// renameRefused asserts a rename is refused with the given status, error code
+// and message, and that the table it named is still where it was.
+func (h *testHarness) renameRefused(t *testing.T, table, body string, status, code int, message string) {
+	t.Helper()
+	before := h.mustDo(t, http.MethodPost, "/v1/table/"+table+"/describe", `{}`, http.StatusOK).Body.String()
+	got := decode[errorResponse](t, h.mustDo(t, http.MethodPost, "/v1/table/"+table+"/rename", body, status))
+	if got.Code != code || !strings.Contains(got.Error, message) {
+		t.Fatalf("rename %s with %s = code %d %q, want code %d containing %q", table, body, got.Code, got.Error, code, message)
+	}
+	after := h.mustDo(t, http.MethodPost, "/v1/table/"+table+"/describe", `{}`, http.StatusOK).Body.String()
+	if after != before {
+		t.Fatalf("a refused rename changed %s: %s, was %s", table, after, before)
+	}
+}
+
+// A rename names its destination the way the Lance Namespace spec does:
+// new_table_name, plus new_namespace_id when the table also moves. It is what
+// every spec client sends, Spark's ALTER TABLE ... RENAME TO among them.
+func TestRenameTableFollowsTheSpec(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$archive/create", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK)
+	location := decode[DescribeTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/describe", `{}`, http.StatusOK)).Location
+
+	// Without new_namespace_id the table stays in its namespace.
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/rename",
+		`{"new_table_name":"orders_v2"}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/exists", `{}`, http.StatusNotFound)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders_v2/exists", `{}`, http.StatusOK)
+
+	// new_namespace_id is named from the root, so the bucket leads it.
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders_v2/rename",
+		`{"new_table_name":"orders_2024","new_namespace_id":["analytics","archive"]}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders_v2/exists", `{}`, http.StatusNotFound)
+	moved := decode[DescribeTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$archive$orders_2024/describe", `{}`, http.StatusOK))
+
+	// Only the catalog entry moves; the dataset stays where it was written.
+	if moved.Location != location {
+		t.Fatalf("renamed table's location = %q, want %q", moved.Location, location)
+	}
+
+	for _, tc := range []struct{ name, body, message string }{
+		{"no destination", `{}`, "new_table_name is required"},
+		{"another bucket", `{"new_table_name":"x","new_namespace_id":["elsewhere","sales"]}`, "a table cannot move between table buckets"},
+		{"a bucket with no namespace", `{"new_table_name":"x","new_namespace_id":["analytics"]}`, "rename destination: table identifier needs a bucket, a namespace and a name"},
+		// [] is given, so it is not "stay put": it names the root, where no table lives.
+		{"the root namespace", `{"new_table_name":"x","new_namespace_id":[]}`, "rename destination: table identifier needs a bucket, a namespace and a name"},
+		// new_id is not in the spec, and no longer read.
+		{"new_id", `{"new_id":["analytics","archive","x"]}`, "new_table_name is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.renameRefused(t, "analytics$archive$orders_2024", tc.body, http.StatusBadRequest, codeInvalidInput, tc.message)
+		})
+	}
+}
+
+// The refusals a rename had before it followed the spec, kept as they were.
+func TestRenameTableRefusals(t *testing.T) {
+	h := newTestHarness(t)
+	// Undeclared, so the bucket can hold an Iceberg table next to Lance ones.
+	h.createBucket(t, "analytics", "")
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$taken/declare", `{}`, http.StatusOK)
+	var created s3tables.CreateTableResponse
+	err := h.admin.Execute(s3tables.WithCatalogAssignedLocation(t.Context()), s3tables.NewManagerClient(h.filer.Client), "CreateTable", &s3tables.CreateTableRequest{
+		TableBucketARN:   h.bucketARN(t, "analytics"),
+		Namespace:        []string{"sales"},
+		Name:             "ledger",
+		Format:           s3tables.FormatIceberg,
+		MetadataLocation: "s3://analytics/sales/ledger/metadata/v1.metadata.json",
+	}, &created, "")
+	if err != nil {
+		t.Fatalf("create iceberg table: %v", err)
+	}
+
+	t.Run("a missing table", func(t *testing.T) {
+		got := decode[errorResponse](t, h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$nope/rename",
+			`{"new_table_name":"x"}`, http.StatusNotFound))
+		if got.Code != codeTableNotFound {
+			t.Fatalf("error code = %d, want %d", got.Code, codeTableNotFound)
+		}
+	})
+	t.Run("onto a taken name", func(t *testing.T) {
+		h.renameRefused(t, "analytics$sales$orders", `{"new_table_name":"taken"}`,
+			http.StatusConflict, codeTableAlreadyExists, "already exists")
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$taken/exists", `{}`, http.StatusOK)
+	})
+	t.Run("an iceberg table", func(t *testing.T) {
+		got := decode[errorResponse](t, h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$ledger/rename",
+			`{"new_table_name":"y"}`, http.StatusNotFound))
+		if got.Code != codeTableNotFound {
+			t.Fatalf("error code = %d, want %d", got.Code, codeTableNotFound)
+		}
+		var loaded s3tables.GetTableResponse
+		if err := h.admin.Execute(t.Context(), s3tables.NewManagerClient(h.filer.Client), "GetTable", &s3tables.GetTableRequest{
+			TableBucketARN: h.bucketARN(t, "analytics"), Namespace: []string{"sales"}, Name: "ledger",
+		}, &loaded, ""); err != nil {
+			t.Fatalf("the iceberg table is gone after a refused rename: %v", err)
+		}
+	})
+	t.Run("a body naming another table", func(t *testing.T) {
+		h.renameRefused(t, "analytics$sales$orders", `{"id":["analytics","sales","other"],"new_table_name":"z"}`,
+			http.StatusBadRequest, codeInvalidInput, "does not match")
+	})
+	t.Run("a route naming no table", func(t *testing.T) {
+		got := decode[errorResponse](t, h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales/rename",
+			`{"new_table_name":"x"}`, http.StatusBadRequest))
+		if got.Code != codeInvalidInput {
+			t.Fatalf("error code = %d, want %d", got.Code, codeInvalidInput)
+		}
+	})
 }

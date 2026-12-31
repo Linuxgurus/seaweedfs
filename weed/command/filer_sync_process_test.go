@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink/localsink"
@@ -165,6 +166,47 @@ func TestGenProcessFunctionRenameCreatesThenDeletes(t *testing.T) {
 	}
 	if got, want := dataSink.ordered, []string{"create", "delete"}; !equalSyncStrings(got, want) {
 		t.Fatalf("call order = %v, want create before delete %v", got, want)
+	}
+}
+
+type guardedRenameSink struct {
+	recordingSyncSink
+	sourcePath util.FullPath
+	targetKey  string
+	deletedAt  int64
+}
+
+func (s *guardedRenameSink) CreateRenameTarget(key string, sourcePath util.FullPath, entry *filer_pb.Entry, signatures []int32) error {
+	s.sourcePath, s.targetKey = sourcePath, key
+	s.ordered = append(s.ordered, "guard")
+	return nil // already superseded
+}
+
+func (s *guardedRenameSink) DeleteEntryVersion(key string, old *filer_pb.Entry, tsNs int64, deleteChunks bool, signatures []int32) error {
+	s.deletedAt = tsNs
+	return s.DeleteEntry(key, old.IsDirectory, deleteChunks, signatures)
+}
+
+func TestGenProcessFunctionRenameRetriesDeleteAfterSupersededTarget(t *testing.T) {
+	dst := &guardedRenameSink{}
+	process := genProcessFunction("/foo", "/dest", nil, nil, nil, nil, dst, true, false)
+	err := process(&filer_pb.SubscribeMetadataResponse{
+		Directory: "/foo/dir", MutationTsNs: 100, TsNs: 200,
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: "old"},
+			NewEntry:      &filer_pb.Entry{Name: "new"},
+			NewParentPath: "/foo/other",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dst.sourcePath != "/foo/other/new" || dst.targetKey != "/dest/other/new" {
+		t.Fatalf("guard got source %q, target %q", dst.sourcePath, dst.targetKey)
+	}
+	if !equalSyncStrings(dst.ordered, []string{"guard", "delete"}) ||
+		!equalSyncStrings(dst.deleteKeys, []string{"/dest/dir/old"}) || dst.deletedAt != 100 {
+		t.Fatalf("calls %v, deletes %v at %d", dst.ordered, dst.deleteKeys, dst.deletedAt)
 	}
 }
 
@@ -376,5 +418,60 @@ func TestGenProcessFunctionLocalSinkStaysInsideTarget(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "escape")); !os.IsNotExist(err) {
 		t.Fatalf("local sink wrote outside %s: %v", target, err)
+	}
+}
+
+func TestGenProcessFunctionSkipsSyncCursors(t *testing.T) {
+	dataSink := &recordingSyncSink{}
+	processFn := genProcessFunction("/", "/", nil, nil, nil, nil, dataSink, true, false)
+	for _, key := range []util.FullPath{util.FullPath(filer.SyncCursorDir), util.FullPath(filer.SyncCursorDir).Child("cursor.json"), util.FullPath(filer.DirectoryEtcSeaweedFS).Child("cursor.json")} {
+		dir, name := key.DirAndName()
+		err := processFn(&filer_pb.SubscribeMetadataResponse{
+			Directory: dir,
+			EventNotification: &filer_pb.EventNotification{
+				NewEntry:      &filer_pb.Entry{Name: name},
+				NewParentPath: dir,
+			},
+		})
+		if err != nil {
+			t.Fatalf("processFn %s: %v", key, err)
+		}
+	}
+	if want := []string{filer.DirectoryEtcSeaweedFS + "/cursor.json"}; !equalSyncStrings(dataSink.createKeys, want) {
+		t.Fatalf("create keys = %v, want %v", dataSink.createKeys, want)
+	}
+}
+
+func TestGenProcessFunctionSyncCursorRenames(t *testing.T) {
+	event := func(oldDir, oldName, newDir, newName string) *filer_pb.SubscribeMetadataResponse {
+		resp := &filer_pb.SubscribeMetadataResponse{Directory: oldDir, EventNotification: &filer_pb.EventNotification{NewParentPath: newDir}}
+		if oldName != "" {
+			resp.EventNotification.OldEntry = &filer_pb.Entry{Name: oldName}
+		}
+		if newName != "" {
+			resp.EventNotification.NewEntry = &filer_pb.Entry{Name: newName}
+		}
+		return resp
+	}
+	tests := []struct {
+		name                   string
+		resp                   *filer_pb.SubscribeMetadataResponse
+		wantCreate, wantDelete []string
+	}{
+		{name: "into the cursor directory", resp: event("/data", "file", filer.SyncCursorDir, "file"), wantDelete: []string{"/data/file"}},
+		{name: "out of the cursor directory", resp: event(filer.SyncCursorDir, "file", "/data", "file"), wantCreate: []string{"/data/file"}},
+		{name: "inside the cursor directory", resp: event(filer.SyncCursorDir, "a.json", filer.SyncCursorDir, "b.json")},
+		{name: "cursor deleted", resp: event(filer.SyncCursorDir, "a.json", "", "")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dataSink := &recordingSyncSink{}
+			if err := genProcessFunction("/", "/", nil, nil, nil, nil, dataSink, true, false)(tt.resp); err != nil {
+				t.Fatalf("processFn: %v", err)
+			}
+			if !equalSyncStrings(dataSink.createKeys, tt.wantCreate) || !equalSyncStrings(dataSink.deleteKeys, tt.wantDelete) || len(dataSink.updateKeys) > 0 {
+				t.Fatalf("create %v delete %v update %v, want create %v delete %v", dataSink.createKeys, dataSink.deleteKeys, dataSink.updateKeys, tt.wantCreate, tt.wantDelete)
+			}
+		})
 	}
 }

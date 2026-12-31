@@ -31,9 +31,12 @@ type attributeCASFiler struct {
 	mu                 sync.Mutex
 	entry              *filer_pb.Entry
 	updates, conflicts int
+	unconditional      int
 	beforeUpdate       func(int, *filer_pb.Entry)
 	afterCommit        func()
 	updateErr          error
+	lostAnswers        int
+	lookupErr          error
 	missing            bool
 }
 
@@ -42,6 +45,9 @@ func (s *attributeCASFiler) LookupDirectoryEntry(ctx context.Context, req *filer
 	defer s.mu.Unlock()
 	if s.missing {
 		return nil, status.Error(codes.NotFound, "deleted")
+	}
+	if s.lookupErr != nil {
+		return nil, s.lookupErr
 	}
 	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(s.entry).(*filer_pb.Entry)}, nil
 }
@@ -56,6 +62,9 @@ func (s *attributeCASFiler) UpdateEntry(ctx context.Context, req *filer_pb.Updat
 	if s.beforeUpdate != nil {
 		s.beforeUpdate(s.updates, s.entry)
 	}
+	if len(req.GetCondition().GetClauses()) == 0 {
+		s.unconditional++
+	}
 	if clauses := req.GetCondition().GetClauses(); len(clauses) > 0 && !proto.Equal(clauses[0].GetExpectedEntry(), s.entry) {
 		s.conflicts++
 		return nil, status.Error(codes.FailedPrecondition, "entry changed")
@@ -67,6 +76,10 @@ func (s *attributeCASFiler) UpdateEntry(ctx context.Context, req *filer_pb.Updat
 		s.mu.Unlock()
 		s.afterCommit()
 		s.mu.Lock()
+	}
+	if s.lostAnswers > 0 {
+		s.lostAnswers--
+		return nil, status.Error(codes.Unavailable, "answer lost")
 	}
 	return &filer_pb.UpdateEntryResponse{LogTsNs: 2000}, nil
 }
@@ -118,6 +131,35 @@ func TestAttributeOnlyConflictOutcomes(t *testing.T) {
 				t.Fatal("failed attribute op changed content")
 			}
 		})
+	}
+}
+
+// An open with O_TRUNC over a cached entry another mount has changed since
+// truncates the owner's entry: the stale copy is refused, never written.
+func TestTruncateEntryReplaysOnOwnerEntry(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	cached := attributeAppendEntry(1)
+	stored := attributeAppendEntry(1)
+	stored.Attributes.FileMode = 0640
+	fake := &attributeCASFiler{entry: stored}
+	startFakeFiler(t, wfs, fake)
+	path := util.FullPath("/dir/file")
+	wfs.inodeToPath.Lookup(util.FullPath("/dir"), 1, true, false, 0, false)
+	wfs.inodeToPath.Lookup(path, 1, false, false, 42, true)
+
+	if code := wfs.truncateEntry(context.Background(), path, cached); code != fuse.OK {
+		t.Fatalf("truncateEntry: %v", code)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.unconditional != 0 || fake.conflicts != 1 || fake.updates != 2 {
+		t.Fatalf("updates=%d conflicts=%d unconditional=%d, want 2, 1, 0", fake.updates, fake.conflicts, fake.unconditional)
+	}
+	if len(fake.entry.Chunks) != 0 || fake.entry.Attributes.FileSize != 0 {
+		t.Fatalf("stored chunks=%d size=%d, want an empty file", len(fake.entry.Chunks), fake.entry.Attributes.FileSize)
+	}
+	if fake.entry.Attributes.FileMode != 0640 {
+		t.Fatalf("stored mode=%o, want the peer's 640", fake.entry.Attributes.FileMode)
 	}
 }
 

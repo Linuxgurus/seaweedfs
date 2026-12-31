@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,12 +28,14 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
@@ -45,9 +50,42 @@ type fakeVolumeServer struct {
 	mu          sync.Mutex
 	deletedFids []string
 	stored      map[string][]byte
+	// uploadStatus, when set, answers every upload with that status the way
+	// an over-budget volume server does; uploads counts the POSTs.
+	uploadStatus int
+	uploads      int
+	// storeFirst, with uploadStatus set, lets the first storeFirst uploads
+	// land before the refusals start.
+	storeFirst int
+	// holdBatchDelete, when set, makes BatchDelete wait until it is closed.
+	holdBatchDelete chan struct{}
+	// holdUploads makes an upload read its body, then wait for the request to
+	// be cancelled; uploadsHeld and uploadsCancelled count them. gotUpload is
+	// signalled (once per held upload) when the body has been read.
+	holdUploads      bool
+	uploadsHeld      int
+	uploadsCancelled int
+	gotUpload        chan struct{}
+	// httpDeletedFids records the fids the gateway's own cleanup DELETEs over
+	// HTTP (a failed chunk write), as opposed to BatchDelete's orphan cleanup.
+	httpDeletedFids []string
+	// beforeRead and beforeStore run when a chunk GET arrives and after a
+	// chunk POST has read its body (before the chunk is stored), letting a
+	// test order or hold the legs of a concurrent copy. Set before use.
+	beforeRead  func(fid string)
+	beforeStore func(fid string)
+	// readStatus, when set, answers every chunk GET with that status the way
+	// a volume server refusing reads for load does. Set before use.
+	readStatus int
 }
 
 func (f *fakeVolumeServer) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
+	f.mu.Lock()
+	hold := f.holdBatchDelete
+	f.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	resp := &volume_server_pb.BatchDeleteResponse{}
@@ -64,12 +102,33 @@ func (f *fakeVolumeServer) deleted() []string {
 	return append([]string(nil), f.deletedFids...)
 }
 
+func (f *fakeVolumeServer) httpDeleted() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.httpDeletedFids...)
+}
+
 func startFakeVolumeServer(t *testing.T) *fakeVolumeServer {
 	t.Helper()
 	v := &fakeVolumeServer{stored: map[string][]byte{}}
 	upload := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fid := strings.TrimPrefix(r.URL.Path, "/")
+		if r.Method == http.MethodDelete {
+			v.mu.Lock()
+			v.httpDeletedFids = append(v.httpDeletedFids, fid)
+			delete(v.stored, fid)
+			v.mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
 		if r.Method == http.MethodGet {
+			if v.beforeRead != nil {
+				v.beforeRead(fid)
+			}
+			if v.readStatus != 0 {
+				w.WriteHeader(v.readStatus)
+				return
+			}
 			v.mu.Lock()
 			data, ok := v.stored[fid]
 			v.mu.Unlock()
@@ -101,7 +160,44 @@ func startFakeVolumeServer(t *testing.T) *fakeVolumeServer {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
+		v.mu.Lock()
+		status := v.uploadStatus
+		if r.Method == http.MethodPost {
+			v.uploads++
+			if v.uploads <= v.storeFirst {
+				status = 0
+			}
+		} else {
+			status = 0
+		}
+		v.mu.Unlock()
+		if status != 0 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(status)
+			io.WriteString(w, `{"error":"volume server upload limit"}`)
+			return
+		}
 		data, _ := io.ReadAll(r.Body)
+		v.mu.Lock()
+		hold := v.holdUploads && r.Method == http.MethodPost
+		if hold {
+			v.uploadsHeld++
+		}
+		v.mu.Unlock()
+		if hold {
+			select {
+			case v.gotUpload <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			v.mu.Lock()
+			v.uploadsCancelled++
+			v.mu.Unlock()
+			return
+		}
+		if v.beforeStore != nil && r.Method == http.MethodPost {
+			v.beforeStore(fid)
+		}
 		v.mu.Lock()
 		v.stored[fid] = data
 		v.mu.Unlock()
@@ -121,6 +217,7 @@ func startFakeVolumeServer(t *testing.T) *fakeVolumeServer {
 	go grpcSrv.Serve(lis)
 	t.Cleanup(grpcSrv.Stop)
 	v.grpcPort = uint32(lis.Addr().(*net.TCPAddr).Port)
+	pb.InvalidateGrpcConnection(lis.Addr().String())
 	return v
 }
 
@@ -150,15 +247,25 @@ type ambiguousPutFiler struct {
 	supersede  *filer_pb.Entry
 	txnErr     error
 	txnNoApply bool
+	// txnResp, when set, is the transaction's answer and nothing is applied.
+	txnResp *filer_pb.ObjectTransactionResponse
 	// beforeCreate runs inside CreateEntry's lock, before the condition is
-	// evaluated, letting a test land a racing write at the worst moment.
+	// evaluated, letting a test land a racing write at the worst moment;
+	// beforeUpdate does the same inside UpdateEntry.
 	// beforeLookup runs inside LookupDirectoryEntry, letting a test delete a
 	// just-committed entry before recovery reads it.
 	beforeCreate func()
+	beforeUpdate func()
 	beforeLookup func(key string)
+	// beforeDelete runs inside DeleteEntry's lock, before the entry is removed.
+	beforeDelete func()
+	// afterTxn runs once a transaction has committed, outside the lock, so a
+	// test can land a racing request before the caller sees the response.
+	afterTxn     func(req *filer_pb.ObjectTransactionRequest)
 	beforeAssign func()
 	stores       int
 	conds        []*filer_pb.WriteCondition
+	updateConds  []*filer_pb.WriteCondition
 }
 
 func (f *ambiguousPutFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
@@ -203,12 +310,40 @@ func (f *ambiguousPutFiler) CreateEntry(_ context.Context, req *filer_pb.CreateE
 }
 
 // putConditionSatisfied mirrors the filer's clauseSatisfied for the condition
-// kinds the ambiguous-route recovery emits.
+// kinds the ambiguous-route recovery and the directory marker write emit.
 func putConditionSatisfied(cond *filer_pb.WriteCondition, current *filer_pb.Entry) bool {
 	for _, c := range cond.GetClauses() {
 		switch c.Kind {
 		case filer_pb.WriteCondition_IF_NOT_EXISTS:
 			if current != nil {
+				return false
+			}
+		case filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL:
+			if v, ok := current.GetExtended()[c.ExtKey]; ok && string(v) == c.ExtValue {
+				return false
+			}
+		case filer_pb.WriteCondition_IF_EXTENDED_TIME_ELAPSED:
+			if current == nil || c.GateKey != "" && string(current.GetExtended()[c.GateKey]) != c.GateValue {
+				continue
+			}
+			if v, ok := current.GetExtended()[c.ExtKey]; ok {
+				if deadline, err := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64); err != nil || deadline > time.Now().Unix() {
+					return false
+				}
+			}
+		case filer_pb.WriteCondition_NONE:
+		case filer_pb.WriteCondition_IF_CHUNKS_EQUAL:
+			counts := map[string]int{}
+			for _, fid := range c.Fids {
+				counts[fid]++
+			}
+			for _, chunk := range current.GetChunks() {
+				if counts[chunk.GetFileIdString()] == 0 {
+					return false
+				}
+				counts[chunk.GetFileIdString()]--
+			}
+			if len(current.GetChunks()) != len(c.Fids) {
 				return false
 			}
 		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
@@ -235,20 +370,44 @@ func putConditionSatisfied(cond *filer_pb.WriteCondition, current *filer_pb.Entr
 func (f *ambiguousPutFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.entries, req.Directory+"/"+req.Name)
+	key := req.Directory + "/" + req.Name
+	if f.beforeDelete != nil {
+		f.beforeDelete()
+	}
+	if f.refusesNonEmpty(key, req.IsRecursive) {
+		return &filer_pb.DeleteEntryResponse{Error: filer.MsgFailDelNonEmptyFolder + ": " + key}, nil
+	}
+	delete(f.entries, key)
 	return &filer_pb.DeleteEntryResponse{}, nil
+}
+
+// refusesNonEmpty reports whether the filer refuses a delete of key: a directory
+// that still holds entries can only be deleted recursively.
+func (f *ambiguousPutFiler) refusesNonEmpty(key string, recursive bool) bool {
+	if entry := f.entries[key]; recursive || entry == nil || !entry.IsDirectory {
+		return false
+	}
+	for k := range f.entries {
+		if strings.HasPrefix(k, key+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *ambiguousPutFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// The filer joins the name the way util.JoinPath does, so an empty name
+	// finds the directory itself.
+	key := string(util.JoinPath(req.Directory, req.Name))
 	if f.beforeLookup != nil {
-		f.beforeLookup(req.Directory + "/" + req.Name)
+		f.beforeLookup(key)
 	}
-	if f.lookupErr != nil && req.Directory+"/"+req.Name == f.lookupFailKey {
+	if f.lookupErr != nil && key == f.lookupFailKey {
 		return nil, f.lookupErr
 	}
-	if entry, ok := f.entries[req.Directory+"/"+req.Name]; ok {
+	if entry, ok := f.entries[key]; ok {
 		out := proto.Clone(entry).(*filer_pb.Entry)
 		filer_pb.AfterEntryDeserialization(out.Chunks)
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: out}, nil
@@ -260,22 +419,34 @@ func (f *ambiguousPutFiler) LookupDirectoryEntry(_ context.Context, req *filer_p
 // key names, the way a real filer evaluates it under the path lock, then
 // applies PUT mutations. Routed-write tests use it to catch a condition sent
 // for an entry the gateway's conditional check never looked at.
-func (f *ambiguousPutFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+func (f *ambiguousPutFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	resp, err := f.objectTransaction(ctx, req)
+	if f.afterTxn != nil {
+		f.afterTxn(req)
+	}
+	return resp, err
+}
+
+func (f *ambiguousPutFiler) objectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.txnCount++
 	if f.txnCheck != nil {
 		f.txnCheck(req)
 	}
+	if f.txnResp != nil {
+		return f.txnResp, nil
+	}
 	key := req.LockKey
 	if req.ConditionKey != "" {
 		key = req.ConditionKey
 	}
 	current := f.entries[key]
-	if current == nil && req.ConditionAltKey != "" && !f.ignoreAltKey {
+	if (current == nil || req.ConditionPreferAlt) && req.ConditionAltKey != "" && !f.ignoreAltKey {
 		// Mirrors the filer's fallback: the alt key is the object's .versions
 		// directory and the entry under test is the one its latest pointer
-		// names; a delete marker resolves to absent.
+		// names; a delete marker resolves to absent. Preferred, it overrides
+		// the primary entry whenever the pointer names a version.
 		if versionsEntry := f.entries[req.ConditionAltKey]; versionsEntry != nil {
 			if latest := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]); latest != "" {
 				key = req.ConditionAltKey + "/" + latest
@@ -310,9 +481,23 @@ func (f *ambiguousPutFiler) ObjectTransaction(_ context.Context, req *filer_pb.O
 				f.entries[m.Directory+"/"+m.Entry.Name] = entry
 				f.ensureParents(m.Directory)
 			case filer_pb.ObjectMutation_DELETE:
+				if f.refusesNonEmpty(m.Directory+"/"+m.Name, m.IsRecursive) {
+					failed := int32(i)
+					return &filer_pb.ObjectTransactionResponse{Error: fmt.Sprintf("mutation %d: %s: %s/%s", i, filer.MsgFailDelNonEmptyFolder, m.Directory, m.Name), FailedMutation: &failed}, nil
+				}
 				delete(f.entries, m.Directory+"/"+m.Name)
 			case filer_pb.ObjectMutation_RECOMPUTE_LATEST:
 				f.applyRecomputeLatest(m)
+			case filer_pb.ObjectMutation_PATCH_EXTENDED:
+				if e := f.entries[m.Directory+"/"+m.Name]; e != nil {
+					if e.Extended == nil {
+						e.Extended = map[string][]byte{}
+					}
+					maps.Copy(e.Extended, m.SetExtended)
+					for _, k := range m.DeleteExtended {
+						delete(e.Extended, k)
+					}
+				}
 			}
 		}
 	}
@@ -345,6 +530,8 @@ func txnConditionHolds(cond *filer_pb.WriteCondition, current *filer_pb.Entry) b
 			ok = current == nil || !etagCandidateMatch(clause.Etags, etag)
 		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
 			ok = (current == nil) == (clause.ExpectedEntry == nil) && (current == nil || proto.Equal(current, clause.ExpectedEntry))
+		case filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, filer_pb.WriteCondition_IF_EXTENDED_TIME_ELAPSED, filer_pb.WriteCondition_IF_CHUNKS_EQUAL:
+			ok = putConditionSatisfied(&filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{clause}}, current)
 		}
 		if !ok {
 			return false
@@ -486,8 +673,23 @@ func (f *ambiguousPutFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateE
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	key := req.Directory + "/" + req.Entry.Name
+	f.updateConds = append(f.updateConds, req.Condition)
+	if f.beforeUpdate != nil {
+		f.beforeUpdate()
+	}
 	if f.updateErr != nil && key == f.updateFailKey {
 		return nil, f.updateErr
+	}
+	// The filer evaluates the condition against the stored entry under the
+	// path lock and answers FailedPrecondition, and an update of an entry that is
+	// gone NotFound. (Unconditioned updates here still create the entry.)
+	if req.Condition != nil {
+		if f.entries[key] == nil {
+			return nil, status.Errorf(codes.NotFound, "not found %s", key)
+		}
+		if !putConditionSatisfied(req.Condition, f.entries[key]) {
+			return nil, status.Errorf(codes.FailedPrecondition, "precondition failed: %s", key)
+		}
 	}
 	f.entries[key] = proto.Clone(req.Entry).(*filer_pb.Entry)
 	return &filer_pb.UpdateEntryResponse{}, nil
@@ -508,14 +710,17 @@ func (f *ambiguousPutFiler) LookupVolume(_ context.Context, req *filer_pb.Lookup
 func newPutTestServer(t *testing.T, filerAddrs ...pb.ServerAddress) *S3ApiServer {
 	t.Helper()
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
-	return &S3ApiServer{
+	s3a := &S3ApiServer{
 		option: &S3ApiServerOption{
 			Filers:         filerAddrs,
 			GrpcDialOption: dialOption,
 			BucketsPath:    "/buckets",
 		},
-		filerClient: wdclient.NewFilerClient(filerAddrs, dialOption, ""),
+		filerClient:       wdclient.NewFilerClient(filerAddrs, dialOption, ""),
+		bucketConfigCache: NewBucketConfigCache(time.Minute),
 	}
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b"})
+	return s3a
 }
 
 func putTestObject(t *testing.T, s3a *S3ApiServer) (string, s3err.ErrorCode) {
@@ -545,6 +750,7 @@ func TestPutToFilerAmbiguousCreateKeepsChunks(t *testing.T) {
 	if etag == "" {
 		t.Fatal("expected an etag")
 	}
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks under a live entry were deleted: %v", deleted)
 	}
@@ -572,6 +778,7 @@ func TestPutToFilerPostCommitErrorKeepsChunks(t *testing.T) {
 	if etag == "" {
 		t.Fatal("expected an etag")
 	}
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks under a live entry were deleted: %v", deleted)
 	}
@@ -603,6 +810,7 @@ func TestPutToFilerPostCommitErrorOnFailoverFilerKeepsChunks(t *testing.T) {
 	if etag == "" {
 		t.Fatal("expected an etag")
 	}
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks under a live entry were deleted: %v", deleted)
 	}
@@ -623,6 +831,7 @@ func TestPutToFilerConfirmedFailureDeletesOrphans(t *testing.T) {
 	if code == s3err.ErrNone {
 		t.Fatal("expected an error when the entry was not created")
 	}
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) == 0 {
 		t.Fatal("orphaned chunks were not deleted")
 	}
@@ -649,6 +858,7 @@ func TestPutToFilerAmbiguousCreateWithStaleEntryKeepsChunks(t *testing.T) {
 	if code == s3err.ErrNone {
 		t.Fatal("expected an error when the create outcome is unknown")
 	}
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks were deleted while the create outcome was unverifiable: %v", deleted)
 	}
@@ -674,6 +884,7 @@ func TestPutToFilerUnverifiableCreateKeepsChunks(t *testing.T) {
 	if code == s3err.ErrNone {
 		t.Fatal("expected an error when the create outcome is unknown")
 	}
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks were deleted while the create outcome was unverifiable: %v", deleted)
 	}
@@ -711,6 +922,7 @@ func TestPutToFilerRoutedAmbiguousKeepsNewerWrite(t *testing.T) {
 	if got := filerImpl.entries["/buckets/b/o"]; got == nil || len(got.Chunks) == 0 || got.Chunks[0].FileId != newer.Chunks[0].FileId {
 		t.Fatalf("the newer write's entry was clobbered: %+v", got)
 	}
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks were deleted during recovery: %v", deleted)
 	}
@@ -897,6 +1109,7 @@ func TestPutToFilerRecoveryCreateNotReplayed(t *testing.T) {
 	if got := filerA.entries["/buckets/b/o"]; got == nil || len(got.Chunks) != 1 {
 		t.Fatalf("the committed entry is missing on the owner: %+v", got)
 	}
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks under a live entry were deleted: %v", deleted)
 	}
@@ -971,6 +1184,7 @@ func TestPutToFilerRoutedRecoveryOwnerDownIsUncertain(t *testing.T) {
 	if filerB.stores != 0 || len(filerB.conds) != 0 {
 		t.Fatalf("the conditional create failed over to another filer: stores=%d conds=%d", filerB.stores, len(filerB.conds))
 	}
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks of a recovery create that may have committed were deleted: %v", deleted)
 	}
@@ -1044,6 +1258,43 @@ func TestPutToFilerRoutedAmbiguousEmptyPutForeignWriteId(t *testing.T) {
 	}
 	if got := filerImpl.entries["/buckets/b/o"]; string(got.GetExtended()[s3_constants.SeaweedFSWriteId]) != "another-write" {
 		t.Fatalf("the older object's entry was replaced: %+v", got)
+	}
+}
+
+// A routed PUT whose name the filer refuses stored nothing, so it answers
+// KeyTooLongError whatever the body's size, and the uploaded chunks are freed.
+func TestPutToFilerRoutedNameTooLong(t *testing.T) {
+	for _, body := range []string{"", "hello world"} {
+		t.Run(fmt.Sprintf("%d-byte body", len(body)), func(t *testing.T) {
+			volume := startFakeVolumeServer(t)
+			firstMutation := int32(0)
+			filerImpl := &ambiguousPutFiler{
+				volume:  volume,
+				entries: map[string]*filer_pb.Entry{},
+				txnResp: &filer_pb.ObjectTransactionResponse{
+					Error:          "mutation 0: entry name too long",
+					ErrorCode:      filer_pb.FilerError_ENTRY_NAME_TOO_LONG,
+					FailedMutation: &firstMutation,
+				},
+			}
+			filerAddr := startFakeFiler(t, filerImpl)
+			s3a := newPutTestServer(t, filerAddr)
+			s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, filerAddr)
+			s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{filerAddr}, 1)
+
+			r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+			_, code, _ := s3a.putToFiler(r, "/buckets/b/o", strings.NewReader(body), "b", "o", 1, 0, nil, false, "")
+			if code != s3err.ErrKeyTooLongError {
+				t.Fatalf("putToFiler returned %v, want KeyTooLongError", code)
+			}
+			if filerImpl.txnCount != 1 || filerImpl.stores != 0 {
+				t.Fatalf("refused PUT was retried: %d transactions, %d creates", filerImpl.txnCount, filerImpl.stores)
+			}
+			s3a.orphanCleanups.Wait(time.Minute)
+			if body != "" && len(volume.deleted()) == 0 {
+				t.Fatal("the refused PUT's chunks were not deleted")
+			}
+		})
 	}
 }
 
@@ -1318,5 +1569,353 @@ func TestTxnConditionHoldsQuotedStoredETag(t *testing.T) {
 	notMatch := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ETAG_NOT_MATCH, Etags: []string{"abc123"}}}}
 	if !txnConditionHolds(match, stored) || txnConditionHolds(notMatch, stored) {
 		t.Fatalf("a quoted stored ETag must compare equal to the same ETag")
+	}
+}
+
+// overloadedUploadError returns what a chunk upload to a holder answering
+// status yields, wrapped the way UploadReaderInChunks wraps it.
+func overloadedUploadError(t *testing.T, status int) error {
+	t.Helper()
+	holder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(status)
+		io.WriteString(w, `{"error":"volume server upload limit"}`)
+	}))
+	defer holder.Close()
+	uploader, err := operation.NewUploader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = uploader.UploadData(context.Background(), []byte("hello"), &operation.UploadOption{
+		UploadUrl:   holder.URL + "/3,01637037d6",
+		MaxAttempts: 1,
+	})
+	if err == nil {
+		t.Fatalf("upload against a %d holder succeeded", status)
+	}
+	return fmt.Errorf("upload chunk: %w", err)
+}
+
+// CopyObject and UploadPartCopy write chunks too: a destination volume short
+// of budget, or a stalled chunk write, is SlowDown there as for PutObject.
+func TestMapCopyErrorOverloadIsSlowDown(t *testing.T) {
+	s3a := &S3ApiServer{}
+	tests := []struct {
+		name string
+		err  error
+		want s3err.ErrorCode
+	}{
+		{"volume 503", fmt.Errorf("upload chunk data: %w", overloadedUploadError(t, http.StatusServiceUnavailable)), s3err.ErrTooManyRequest},
+		{"volume 429", fmt.Errorf("upload chunk data: %w", overloadedUploadError(t, http.StatusTooManyRequests)), s3err.ErrTooManyRequest},
+		{"exhausted stall", fmt.Errorf("upload chunk data: %w", operation.ErrUploadStalled), s3err.ErrTooManyRequest},
+		{"volume 500", fmt.Errorf("upload chunk data: %w", overloadedUploadError(t, http.StatusInternalServerError)), s3err.ErrInternalError},
+		{"plain error", errors.New("upload chunk data: 503 service unavailable"), s3err.ErrInternalError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := s3a.mapCopyErrorToS3Error(tt.err); got != tt.want {
+				t.Errorf("mapCopyErrorToS3Error(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+// A volume that refuses the write for lack of budget, or a stall that used up
+// its retries, is load the client should back off from: SlowDown, not a 500
+// the client cannot tell from a fault.
+func TestMapChunkedUploadErrorOverloadIsSlowDown(t *testing.T) {
+	// A dial failure is a status-0 error too, but not a stall.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := lis.Addr().String()
+	lis.Close()
+	uploader, err := operation.NewUploader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, dialErr := uploader.UploadData(context.Background(), []byte("hello"), &operation.UploadOption{
+		UploadUrl:   "http://" + closedAddr + "/3,01637037d6",
+		MaxAttempts: 1,
+	})
+	if dialErr == nil {
+		t.Fatal("upload to a closed port succeeded")
+	}
+
+	tests := []struct {
+		name string
+		err  error
+		want s3err.ErrorCode
+	}{
+		{"volume 503", overloadedUploadError(t, http.StatusServiceUnavailable), s3err.ErrTooManyRequest},
+		{"volume 429", overloadedUploadError(t, http.StatusTooManyRequests), s3err.ErrTooManyRequest},
+		{"exhausted stall", fmt.Errorf("upload chunk: %w", operation.ErrUploadStalled), s3err.ErrTooManyRequest},
+		{"volume 500", overloadedUploadError(t, http.StatusInternalServerError), s3err.ErrInternalError},
+		{"dial failure", fmt.Errorf("upload chunk: %w", dialErr), s3err.ErrInternalError},
+		{"plain error", errors.New("upload chunk: 503 service unavailable"), s3err.ErrInternalError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := mapChunkedUploadErrorToS3Error(context.Background(), tt.err); got != tt.want {
+				t.Errorf("mapChunkedUploadErrorToS3Error(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+// End to end: every holder over budget answers 503; the PUT answers SlowDown
+// after one reassign, not an InternalError after three.
+func TestPutToFilerVolumeOverloadAnswersSlowDown(t *testing.T) {
+	volume := startFakeVolumeServer(t)
+	volume.mu.Lock()
+	volume.uploadStatus = http.StatusServiceUnavailable
+	volume.mu.Unlock()
+	filerImpl := &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}, apply: true}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+
+	_, code := putTestObject(t, s3a)
+	if code != s3err.ErrTooManyRequest {
+		t.Fatalf("putToFiler returned %v, want ErrTooManyRequest (SlowDown)", code)
+	}
+	volume.mu.Lock()
+	uploads := volume.uploads
+	volume.mu.Unlock()
+	if uploads != 2 {
+		t.Fatalf("volume saw %d upload POSTs, want 2 (one per assignment)", uploads)
+	}
+}
+
+// A write that fails part way answers SlowDown without waiting for the chunks
+// that landed to be deleted: under load a volume takes seconds per delete, and
+// a client still waiting for them gives up and sends the PUT again.
+func TestPutToFilerAnswersBeforeOrphanCleanup(t *testing.T) {
+	volume := startFakeVolumeServer(t)
+	release := make(chan struct{})
+	volume.mu.Lock()
+	volume.uploadStatus = http.StatusServiceUnavailable
+	volume.storeFirst = 1
+	volume.holdBatchDelete = release
+	volume.mu.Unlock()
+	filerImpl := &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}, apply: true}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+	s3a.option.MaxMB = 1
+
+	r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+	done := make(chan s3err.ErrorCode, 1)
+	go func() {
+		_, code, _ := s3a.putToFiler(r, "/buckets/b/o", bytes.NewReader(make([]byte, 3<<20)), "b", "o", 1, 0, nil, false, "")
+		done <- code
+	}()
+	select {
+	case code := <-done:
+		if code != s3err.ErrTooManyRequest {
+			t.Fatalf("putToFiler returned %v, want ErrTooManyRequest (SlowDown)", code)
+		}
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("the answer waited for the orphaned chunks to be deleted")
+	}
+	if deleted := volume.deleted(); len(deleted) != 0 {
+		t.Fatalf("orphans deleted before the hold was released: %v", deleted)
+	}
+
+	// The cleanup still runs, and deletes the one chunk that landed.
+	close(release)
+	s3a.orphanCleanups.Wait(time.Minute)
+	volume.mu.Lock()
+	landed := make([]string, 0, len(volume.stored))
+	for fid := range volume.stored {
+		landed = append(landed, fid)
+	}
+	volume.mu.Unlock()
+	if deleted := volume.deleted(); len(landed) != 1 || len(deleted) != 1 || deleted[0] != landed[0] {
+		t.Fatalf("orphan cleanup deleted %v, want only the chunk that landed, %v", deleted, landed)
+	}
+}
+
+// A body that fails its digest, and a create the filer refused, leave chunks
+// behind too, and answer without waiting for them.
+func TestPutToFilerRefusedWriteAnswersBeforeOrphanCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sha256    string
+		createErr error
+	}{
+		// SHA-256, not Content-Md5: under fips140=only no MD5 is computed, so a
+		// Content-Md5 mismatch would not refuse the write.
+		{name: "digest mismatch", sha256: "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="},
+		{name: "create refused", createErr: status.Error(codes.Internal, "store is down")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			volume := startFakeVolumeServer(t)
+			release := make(chan struct{})
+			volume.mu.Lock()
+			volume.holdBatchDelete = release
+			volume.mu.Unlock()
+			filerImpl := &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}, createErr: tc.createErr}
+			s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+
+			r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+			if tc.sha256 != "" {
+				r.Header.Set(s3_constants.AmzChecksumSHA256, tc.sha256)
+			}
+			done := make(chan s3err.ErrorCode, 1)
+			go func() {
+				_, code, _ := s3a.putToFiler(r, "/buckets/b/o", strings.NewReader("hello world"), "b", "o", 1, 0, nil, false, "")
+				done <- code
+			}()
+			select {
+			case code := <-done:
+				if code == s3err.ErrNone {
+					t.Fatal("the refused write was reported as stored")
+				}
+			case <-time.After(10 * time.Second):
+				close(release)
+				t.Fatal("the answer waited for the orphaned chunks to be deleted")
+			}
+			close(release)
+			s3a.orphanCleanups.Wait(time.Minute)
+			if deleted := volume.deleted(); len(deleted) != 1 {
+				t.Fatalf("orphan cleanup deleted %v, want the one chunk that landed", deleted)
+			}
+		})
+	}
+}
+
+// A stopping gateway waits for the cleanups its answered requests left running:
+// the HTTP drain no longer does, and nothing else deletes those chunks.
+func TestShutdownWaitsForOrphanCleanups(t *testing.T) {
+	volume := startFakeVolumeServer(t)
+	release := make(chan struct{})
+	volume.mu.Lock()
+	volume.holdBatchDelete = release
+	volume.mu.Unlock()
+	s3a := newPutTestServer(t, startFakeFiler(t, &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}}))
+	s3a.deleteOrphanedChunksAfterAnswer([]*filer_pb.FileChunk{{FileId: "3,0100000001"}})
+
+	stopped := make(chan struct{})
+	go func() {
+		s3a.Shutdown()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Error("the gateway stopped with a cleanup still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-stopped
+	if deleted := volume.deleted(); len(deleted) != 1 {
+		t.Fatalf("deleted %v, want the orphaned chunk", deleted)
+	}
+}
+
+// The same holds for the deletes of a failed chunk attempt.
+func TestShutdownWaitsForChunkCleanups(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	release := make(chan struct{})
+	var deletes atomic.Int32
+	holder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			<-release
+			deletes.Add(1)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer holder.Close()
+	_, err := operation.UploadReaderInChunks(context.Background(), strings.NewReader("hello"), &operation.ChunkedUploadOption{
+		ChunkSize: 1024,
+		AssignFunc: func(context.Context, int, uint64) (*operation.VolumeAssignRequest, *operation.AssignResult, error) {
+			return nil, &operation.AssignResult{Fid: "3,0100000001", Url: strings.TrimPrefix(holder.URL, "http://"), Count: 1}, nil
+		},
+	})
+	if err == nil {
+		t.Fatal("the refused chunk was reported as stored")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		(&S3ApiServer{}).Shutdown()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Error("the gateway stopped with a cleanup still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-stopped
+	if got := deletes.Load(); got != 1 {
+		t.Fatalf("%d deletes of the abandoned chunk, want 1", got)
+	}
+}
+
+// The client going away must stop the chunk uploads: they follow the request
+// context instead of running on, holding buffers, until a volume times out.
+func TestPutToFilerClientGoneCancelsChunkUploads(t *testing.T) {
+	volume := startFakeVolumeServer(t)
+	volume.mu.Lock()
+	volume.holdUploads = true
+	volume.gotUpload = make(chan struct{}, 1)
+	volume.mu.Unlock()
+	filerImpl := &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}, apply: true}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := httptest.NewRequest(http.MethodPut, "/b/o", nil).WithContext(ctx)
+
+	type result struct {
+		code s3err.ErrorCode
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, code, _ := s3a.putToFiler(r, "/buckets/b/o", strings.NewReader("hello world"), "b", "o", 1, 0, nil, false, "")
+		done <- result{code}
+	}()
+
+	select {
+	case <-volume.gotUpload:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the volume never received the chunk upload")
+	}
+	time.AfterFunc(100*time.Millisecond, cancel)
+
+	select {
+	case res := <-done:
+		if res.code != s3err.ErrClientDisconnected {
+			t.Fatalf("putToFiler returned %v, want ErrClientDisconnected", res.code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("putToFiler kept running after the client went away")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		volume.mu.Lock()
+		cancelled := volume.uploadsCancelled
+		volume.mu.Unlock()
+		if cancelled > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the volume never saw the upload being cancelled")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// The volume commits on a context that ignores the cancel, so a body it
+	// already holds may still land: the cancelled chunk's fid must be deleted
+	// rather than left as a needle nothing references. The delete runs after
+	// the upload returned, so give it a moment.
+	filerImpl.mu.Lock()
+	assigned := fmt.Sprintf("3,%016x%08x", filerImpl.nextKey, uint32(filerImpl.nextKey))
+	filerImpl.mu.Unlock()
+	for deadline := time.Now().Add(5 * time.Second); !slices.Contains(volume.httpDeleted(), assigned); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the cancelled chunk %s was not deleted, deletes=%v", assigned, volume.httpDeleted())
+		}
 	}
 }

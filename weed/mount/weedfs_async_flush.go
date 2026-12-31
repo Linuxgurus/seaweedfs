@@ -53,8 +53,8 @@ func (wfs *WFS) processAsyncFlushItem(item *asyncFlushItem) {
 // This enables close() to return immediately for small file workloads (e.g., rsync),
 // while the actual I/O happens concurrently in the background.
 func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
-	glog.V(4).Infof("completeAsyncFlush inode %d fh %d saved=%s/%s dirtyMetadata=%v isDeleted=%v isRenamed=%v",
-		fh.inode, fh.fh, fh.savedDir, fh.savedName, fh.dirtyMetadata, fh.isDeleted, fh.isRenamed)
+	glog.V(4).Infof("completeAsyncFlush inode %d fh %d saved=%s/%s dirtyMetadata=%v isRenamed=%v",
+		fh.inode, fh.fh, fh.savedDir, fh.savedName, fh.dirtyMetadata, fh.isRenamed.Load())
 
 	// Phase 1: Flush dirty pages — seals writable chunks, uploads to volume servers, and waits.
 	// Writeback uploads retry transient errors until they succeed, so a failure here
@@ -70,17 +70,18 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 		// handle.  In that case the filer entry is already gone and
 		// flushing would recreate it.  The uploaded chunks become orphans
 		// and are cleaned up by volume.fsck.
-		if fh.isDeleted || fh.isRenamed {
-			if fh.isDeleted {
-				glog.V(3).Infof("completeAsyncFlush inode %d: file was unlinked, skipping metadata flush", fh.inode)
-			} else {
-				glog.V(3).Infof("completeAsyncFlush inode %d: file was renamed, skipping old-path metadata flush (Rename handles it)", fh.inode)
-			}
-		} else if savedInode, found := wfs.inodeToPath.GetInode(util.FullPath(fh.savedDir).Child(fh.savedName)); !found || savedInode != fh.inode {
+		//
+		// A rename whose outcome is unknown is read under the publication
+		// lock instead: a retry at the filer may still settle it.
+		if wfs.handleDeleted(fh) {
+			glog.V(3).Infof("completeAsyncFlush inode %d: file was unlinked, skipping metadata flush", fh.inode)
+		} else if savedInode, found := wfs.inodeToPath.GetInode(util.FullPath(fh.savedDir).Child(fh.savedName)); !fh.unpublishedCreate() && (!found || savedInode != fh.inode) {
 			// The saved path no longer maps to this inode — the file was
 			// renamed (or deleted and recreated). Flushing metadata under
 			// the old path would re-insert a stale entry into the meta
-			// cache, breaking git's lock file protocol.
+			// cache, breaking git's lock file protocol. An unpublished
+			// create has no stored entry to go stale: its flush creates the
+			// entry only if the name is free, or is refused and retained.
 			glog.V(3).Infof("completeAsyncFlush inode %d: saved path %s/%s no longer maps to this inode, skipping metadata flush",
 				fh.inode, fh.savedDir, fh.savedName)
 		} else {
@@ -140,7 +141,7 @@ func isFilerUnreachable(err error) bool {
 // nothing else holds these references: like the writeback chunk uploads, it
 // keeps retrying for as long as the filer is unreachable.
 func (wfs *WFS) flushMetadataWithRetry(fh *FileHandle, dir, name string, fileFullPath util.FullPath) error {
-	publication := &contentPublication{failure: fh.writebackContentError, writes: fh.pageWrites.Load()}
+	publication := &contentPublication{failure: fh.writebackContentError, writes: fh.pageWrites.Load(), deferred: true}
 	attempts := 0
 	err := retryMetadataFlushUntil(context.Background(), func() error {
 		attempts++
@@ -166,10 +167,29 @@ func (wfs *WFS) flushMetadataWithRetry(fh *FileHandle, dir, name string, fileFul
 	return err
 }
 
+// Stop admitting placeholder deletions before waiting. The interrupt
+// hook can run while FUSE is still delivering final releases.
+func (wfs *WFS) drainAsyncFlushes() {
+	wfs.pendingAsyncFlushMu.Lock()
+	wfs.sseRollbackClosed = true
+	wfs.pendingAsyncFlushMu.Unlock()
+	wfs.asyncFlushWg.Wait()
+}
+
 // WaitForAsyncFlush waits for all pending background flush work items to complete.
 // Called before unmount cleanup to ensure no data is lost.
 func (wfs *WFS) WaitForAsyncFlush() {
-	wfs.asyncFlushWg.Wait()
+	wfs.drainAsyncFlushes()
+	// Directory times waiting for their save go out before the mount does,
+	// unless the filer does not take them in time.
+	if wfs.dirTimes != nil {
+		wfs.dirTimes.stop()
+		ctx, cancel := context.WithTimeout(context.Background(), metadataFlushTimeout)
+		if err := wfs.dirTimes.saveNow(ctx); err != nil {
+			glog.Warningf("unmount: times of %d directories not saved: %v", wfs.dirTimes.unsaved(), err)
+		}
+		cancel()
+	}
 	// Shutdown reaches here from both the interrupt hook and the path that
 	// resumes once serving stops, so closing has to survive a second caller.
 	wfs.asyncFlushClose.Do(func() {

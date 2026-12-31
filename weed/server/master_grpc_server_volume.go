@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -251,7 +252,9 @@ func (ms *MasterServer) LookupVolume(ctx context.Context, req *master_pb.LookupV
 		}
 		if result, found := volumeLocations[vid]; found {
 			var locations []*master_pb.Location
+			var urls []string
 			for _, loc := range result.Locations {
+				urls = append(urls, loc.Url)
 				locations = append(locations, &master_pb.Location{
 					Url:               loc.Url,
 					PublicUrl:         loc.PublicUrl,
@@ -264,16 +267,21 @@ func (ms *MasterServer) LookupVolume(ctx context.Context, req *master_pb.LookupV
 			}
 			var auth string
 			if commaSep > 0 { // this is a file id
-				auth = string(security.GenJwtForVolumeServer(ms.guard.SigningKey(), ms.guard.ExpiresAfterSec(), result.VolumeOrFileId))
+				auth = string(security.GenJwtForVolumeServer(ms.guard.SigningKey(), ms.guard.ExpiresAfterSec(), baseFid(volumeOrFileId)))
 			}
 			if result.NotFound {
 				notFoundCount++
 			}
+			var minWritableCopies int
+			if volumeId, err := needle.NewVolumeId(vid); err == nil {
+				minWritableCopies = ms.Topo.DegradedMinCopies(req.Collection, volumeId, urls)
+			}
 			resp.VolumeIdLocations = append(resp.VolumeIdLocations, &master_pb.LookupVolumeResponse_VolumeIdLocation{
-				VolumeOrFileId: result.VolumeOrFileId,
-				Locations:      locations,
-				Error:          result.Error,
-				Auth:           auth,
+				VolumeOrFileId:    result.VolumeOrFileId,
+				Locations:         locations,
+				Error:             result.Error,
+				Auth:              auth,
+				MinWritableCopies: uint32(minWritableCopies),
 			})
 		}
 	}
@@ -282,9 +290,11 @@ func (ms *MasterServer) LookupVolume(ctx context.Context, req *master_pb.LookupV
 	// reported yet, so no part of the answer can be treated as authoritative.
 	// Callers retry Unavailable; a partial answer would let them take a
 	// missing volume as gone.
-	if notFoundCount > 0 && ms.Topo.IsLeader() && ms.Topo.IsWarmingUp() {
+	// The whole window, even if the warm-up ended early: it did not wait for
+	// servers the previous leader had not told about.
+	if notFoundCount > 0 && ms.Topo.IsLeader() && ms.Topo.InWarmupWindow() {
 		glog.V(0).Infof("lookup volume warming up: topology is still loading (%d of %d not found)", notFoundCount, len(req.VolumeOrFileIds))
-		return nil, warmingUpError(ms.Topo.RemainingWarmupDuration())
+		return nil, warmingUpError(ms.Topo.RemainingWarmupWindow())
 	}
 
 	return resp, nil
@@ -321,24 +331,16 @@ func (ms *MasterServer) Statistics(ctx context.Context, req *master_pb.Statistic
 		return nil, raft.NotLeaderError
 	}
 
-	// an empty collection means all collections, and a named collection covers
-	// all its layouts and EC volumes
-	stats := ms.Topo.CollectionVolumeStats(req.Collection)
-	totalSize := uint64(ms.Topo.GetDiskUsages().GetMaxVolumeCount() * int64(ms.option.VolumeSizeLimitMB) * 1024 * 1024)
+	aggregate := ms.statisticsCache.get(ms.Topo.GetLastLeaderChangeTime(), ms.collectStatistics)
+	// an empty collection means all collections
+	stats := aggregate.cluster
+	if req.Collection != "" {
+		stats = aggregate.collections[req.Collection]
+	}
 	// capacity is cluster-wide, so what is left over is what every collection
 	// has not taken, not just the one asked about
-	clusterUsedSize := stats.UsedSize
-	if req.Collection != "" {
-		clusterUsedSize = ms.Topo.CollectionVolumeStats("").UsedSize
-	}
-	// volume slots are provisioning, not capacity: a cluster configured with
-	// more of them than its disks hold would report space it can never take.
-	// What the disks still have free, on top of what the cluster already wrote,
-	// is the real ceiling.
-	if freeBytes, reported := ms.Topo.FreeBytes(); reported {
-		totalSize = min(totalSize, clusterUsedSize+freeBytes)
-	}
-	// and the free space holds that many copies fewer of whatever the caller writes
+	totalSize, clusterUsedSize := aggregate.totalSize, aggregate.cluster.UsedSize
+	// the free space holds that many copies fewer of whatever the caller writes
 	var freeSize uint64
 	if totalSize > clusterUsedSize {
 		freeSize = (totalSize - clusterUsedSize) / uint64(ms.replicaCopyCount(req.Replication))
@@ -352,6 +354,29 @@ func (ms *MasterServer) Statistics(ctx context.Context, req *master_pb.Statistic
 	}
 
 	return resp, nil
+}
+
+// collectStatistics walks the topology for what Statistics reads about the
+// cluster and each of its collections.
+func (ms *MasterServer) collectStatistics() statisticsAggregate {
+	if walked := ms.statisticsCache.walked; walked != nil {
+		walked()
+	}
+	// a collection covers all its layouts and EC volumes
+	aggregate := statisticsAggregate{collections: ms.Topo.VolumeStatsByCollection()}
+	for _, stats := range aggregate.collections {
+		aggregate.cluster.Add(stats)
+	}
+	totalSize := uint64(ms.Topo.GetDiskUsages().GetMaxVolumeCount() * int64(ms.option.VolumeSizeLimitMB) * 1024 * 1024)
+	// volume slots are provisioning, not capacity: a cluster configured with
+	// more of them than its disks hold would report space it can never take.
+	// What the disks still have free, on top of what the cluster already wrote,
+	// is the real ceiling.
+	if freeBytes, reported := ms.Topo.FreeBytes(); reported {
+		totalSize = min(totalSize, aggregate.cluster.UsedSize+freeBytes)
+	}
+	aggregate.totalSize = totalSize
+	return aggregate
 }
 
 // replicaCopyCount returns how many copies the given replication makes, falling
@@ -473,6 +498,9 @@ func (ms *MasterServer) VacuumVolume(ctx context.Context, req *master_pb.VacuumV
 }
 
 func (ms *MasterServer) DisableVacuum(ctx context.Context, req *master_pb.DisableVacuumRequest) (*master_pb.DisableVacuumResponse, error) {
+	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
 	// The caller explicitly indicates whether this disable request comes
 	// from the vacuum plugin monitor. Track ownership so the safety net
 	// in the vacuum loop won't override an operator's intentional disable.
@@ -486,6 +514,9 @@ func (ms *MasterServer) DisableVacuum(ctx context.Context, req *master_pb.Disabl
 }
 
 func (ms *MasterServer) EnableVacuum(ctx context.Context, req *master_pb.EnableVacuumRequest) (*master_pb.EnableVacuumResponse, error) {
+	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
 	if req.GetByPlugin() {
 		ms.Topo.EnableVacuumByPlugin()
 	} else {
@@ -513,12 +544,13 @@ func (ms *MasterServer) VolumeMarkReadonly(ctx context.Context, req *master_pb.V
 		if dn.Ip == req.Ip && dn.Port == int(req.Port) {
 			found = true
 			if req.IsReadonly {
-				vl.SetVolumeReadOnly(dn, vid)
+				// an older volume server does not say; its mark may take deletes
+				ms.Topo.SetVolumeReadOnly(vl, dn, vid, req.CanDelete == nil || req.GetCanDelete())
 				if pending := vl.GetPendingSize(vid); pending > 0 {
 					glog.V(0).Infof("volume %d marked readonly with %d pending bytes", vid, pending)
 				}
 			} else {
-				vl.SetVolumeWritable(dn, vid)
+				ms.Topo.SetVolumeWritable(vl, dn, vid)
 			}
 		}
 	}
@@ -540,6 +572,9 @@ func (ms *MasterServer) VolumeMarkReadonly(ctx context.Context, req *master_pb.V
 }
 
 func (ms *MasterServer) ResumeVolumeGrowth(ctx context.Context, req *master_pb.ResumeVolumeGrowthRequest) (*master_pb.ResumeVolumeGrowthResponse, error) {
+	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
 	if !ms.Topo.IsLeader() {
 		return nil, raft.NotLeaderError
 	}
@@ -547,6 +582,12 @@ func (ms *MasterServer) ResumeVolumeGrowth(ctx context.Context, req *master_pb.R
 }
 
 func (ms *MasterServer) VolumeGrow(ctx context.Context, req *master_pb.VolumeGrowRequest) (*master_pb.VolumeGrowResponse, error) {
+	// The growth loop calls this in-process, without a gRPC peer.
+	if _, fromPeer := peer.FromContext(ctx); fromPeer {
+		if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if !ms.Topo.IsLeader() {
 		return nil, raft.NotLeaderError
 	}

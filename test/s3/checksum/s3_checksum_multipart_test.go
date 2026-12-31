@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 
@@ -17,6 +18,15 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/stretchr/testify/require"
 )
+
+// skipIfRefusedUnderFIPS140Only skips a case for a checksum algorithm the
+// server refuses when S3_FIPS140_ONLY=1 says it runs under GODEBUG=fips140=only:
+// SHA-1 is not an approved algorithm there, so SHA-1 checksums get NotImplemented.
+func skipIfRefusedUnderFIPS140Only(t *testing.T, algorithm types.ChecksumAlgorithm) {
+	if os.Getenv("S3_FIPS140_ONLY") == "1" && algorithm == types.ChecksumAlgorithmSha1 {
+		t.Skip("SHA-1 checksums are refused under fips140=only")
+	}
+}
 
 // newTrailerChecksumClient returns a client that can send flexible checksums.
 // aws-sdk-go-v2 sends them as unsigned streaming trailers, which it refuses over
@@ -91,6 +101,7 @@ func TestMultipartCopyPreservesChecksum(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(string(tc.algorithm), func(t *testing.T) {
+			skipIfRefusedUnderFIPS140Only(t, tc.algorithm)
 			sourceKey := "source-" + string(tc.algorithm)
 			source, err := client.PutObject(context.Background(), &s3.PutObjectInput{
 				Bucket:            aws.String(bucket),
@@ -196,6 +207,7 @@ func TestMultipartUploadReturnsObjectChecksum(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(string(tc.algorithm), func(t *testing.T) {
+			skipIfRefusedUnderFIPS140Only(t, tc.algorithm)
 			key := "multipart-" + string(tc.algorithm)
 			create, err := client.CreateMultipartUpload(context.Background(), &s3.CreateMultipartUploadInput{
 				Bucket:            aws.String(bucket),
@@ -246,4 +258,56 @@ func TestMultipartUploadReturnsObjectChecksum(t *testing.T) {
 			require.Equal(t, aws.ToString(tc.completeSum(done)), aws.ToString(tc.headSum(head)))
 		})
 	}
+}
+
+// As on S3, a multipart upload without a checksum gets a full-object CRC64NVME:
+// each part gets one, returned only for parts that sent one, and completion
+// combines them.
+func TestMultipartUploadWithoutChecksumGetsFullObjectCRC64NVME(t *testing.T) {
+	client := s3.New(getS3Client(t).Options(), func(o *s3.Options) {
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+	})
+	bucket := uniqueBucket()
+	createBucket(t, client, bucket)
+	defer cleanupBucket(t, client, bucket)
+
+	key := "multipart-nosum"
+	parts := [][]byte{bytes.Repeat([]byte("a"), 5*1024*1024), []byte("tail")}
+	create, err := client.CreateMultipartUpload(context.Background(), &s3.CreateMultipartUploadInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	})
+	require.NoError(t, err)
+
+	var completed []types.CompletedPart
+	for i, data := range parts {
+		part, err := client.UploadPart(context.Background(), &s3.UploadPartInput{
+			Bucket:     aws.String(bucket),
+			Key:        aws.String(key),
+			UploadId:   create.UploadId,
+			PartNumber: aws.Int32(int32(i + 1)),
+			Body:       bytes.NewReader(data),
+		})
+		require.NoError(t, err)
+		require.Nil(t, part.ChecksumCRC64NVME)
+		completed = append(completed, types.CompletedPart{ETag: part.ETag, PartNumber: aws.Int32(int32(i + 1))})
+	}
+	complete, err := client.CompleteMultipartUpload(context.Background(), &s3.CompleteMultipartUploadInput{
+		Bucket:          aws.String(bucket),
+		Key:             aws.String(key),
+		UploadId:        create.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: completed},
+	})
+	require.NoError(t, err)
+	want := crc64nvmeBase64(bytes.Join(parts, nil))
+	require.Equal(t, want, aws.ToString(complete.ChecksumCRC64NVME))
+
+	head, err := client.HeadObject(context.Background(), &s3.HeadObjectInput{
+		Bucket:       aws.String(bucket),
+		Key:          aws.String(key),
+		ChecksumMode: types.ChecksumModeEnabled,
+	})
+	require.NoError(t, err)
+	require.Equal(t, want, aws.ToString(head.ChecksumCRC64NVME))
+	require.Equal(t, types.ChecksumTypeFullObject, head.ChecksumType)
 }

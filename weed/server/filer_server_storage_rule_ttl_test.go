@@ -1,16 +1,22 @@
 package weed_server
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 const ttlRulePrefix = "/buckets/ttl/"
@@ -215,6 +221,115 @@ func TestPostHandlerMatchesStorageRuleOnDecodedPath(t *testing.T) {
 	}
 }
 
+// A write to an existing directory without a trailing slash lands on a child
+// of it, so the read-only rule has to be matched on that child path.
+func TestPostHandlerChecksReadOnlyOnFinalPath(t *testing.T) {
+	const readOnlyPrefix = "/buckets/demo/"
+	multipartBody := func(t *testing.T) (*bytes.Buffer, string) {
+		body := &bytes.Buffer{}
+		mw := multipart.NewWriter(body)
+		part, err := mw.CreateFormFile("file", "marker.txt")
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		part.Write([]byte("hello"))
+		mw.Close()
+		return body, mw.FormDataContentType()
+	}
+	tests := []struct {
+		name    string
+		request func(t *testing.T) *http.Request
+		child   string
+	}{
+		{
+			name: "multipart POST",
+			request: func(t *testing.T) *http.Request {
+				body, contentType := multipartBody(t)
+				req := httptest.NewRequest(http.MethodPost, "/buckets/demo", body)
+				req.Header.Set("Content-Type", contentType)
+				return req
+			},
+			child: readOnlyPrefix + "marker.txt",
+		},
+		{
+			name: "PUT",
+			request: func(t *testing.T) *http.Request {
+				return httptest.NewRequest(http.MethodPut, "/buckets/demo", strings.NewReader("hello"))
+			},
+			child: readOnlyPrefix + "demo",
+		},
+		{
+			name: "copy",
+			request: func(t *testing.T) *http.Request {
+				return httptest.NewRequest(http.MethodPost, "/buckets/demo?cp.from=/src.txt", http.NoBody)
+			},
+			child: readOnlyPrefix + "src.txt",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newRenameTestStore()
+			source := newFileEntry("/src.txt", 11)
+			source.Content = []byte("hello")
+			store.entries["/src.txt"] = source
+			store.entries["/buckets/demo"] = newDirectoryEntry("/buckets/demo", 10)
+
+			server := &FilerServer{
+				filer:          newRenameTestFiler(t, store),
+				option:         &FilerOption{SaveToFilerLimit: 1024},
+				entryLockTable: util.NewLockTable[util.FullPath](),
+			}
+			if err := server.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{
+				LocationPrefix: readOnlyPrefix,
+				ReadOnly:       true,
+			}); err != nil {
+				t.Fatalf("AddLocationConf: %v", err)
+			}
+
+			rec := httptest.NewRecorder()
+			server.PostHandler(rec, tt.request(t), 0)
+			if rec.Code != http.StatusInsufficientStorage {
+				t.Errorf("status = %d, want %d; body=%q", rec.Code, http.StatusInsufficientStorage, rec.Body.String())
+			}
+			if _, err := store.FindEntry(context.Background(), util.FullPath(tt.child)); err == nil {
+				t.Errorf("%s landed in the read-only path", tt.child)
+			}
+		})
+	}
+}
+
+// saveMetaData resolves the path it persists on its own, so it has to refuse a
+// read-only path even when the earlier check saw a different one.
+func TestSaveMetaDataChecksReadOnlyOnPersistedPath(t *testing.T) {
+	const readOnlyPrefix = "/buckets/demo/"
+	store := newRenameTestStore()
+	store.entries["/buckets/demo"] = newDirectoryEntry("/buckets/demo", 10)
+	server := &FilerServer{
+		filer:          newRenameTestFiler(t, store),
+		option:         &FilerOption{},
+		entryLockTable: util.NewLockTable[util.FullPath](),
+	}
+	if err := server.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{
+		LocationPrefix: readOnlyPrefix,
+		ReadOnly:       true,
+	}); err != nil {
+		t.Fatalf("AddLocationConf: %v", err)
+	}
+
+	chunks := []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 5}}
+	req := httptest.NewRequest(http.MethodPost, "/buckets/demo", http.NoBody)
+	_, err, uncommitted := server.saveMetaData(context.Background(), req, "marker.txt", "", &operation.StorageOption{}, 0, nil, chunks, 5, nil)
+	if !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("saveMetaData err = %v, want ErrReadOnly", err)
+	}
+	if len(uncommitted) != 1 {
+		t.Errorf("uncommitted chunks = %d, want the uploaded chunk back for cleanup", len(uncommitted))
+	}
+	if _, err := store.FindEntry(context.Background(), readOnlyPrefix+"marker.txt"); err == nil {
+		t.Error("entry landed in the read-only path")
+	}
+}
+
 // A completed TUS upload uploads its chunks under the target path's rule, so the
 // entry it lands has to expire with them.
 func TestCompleteTusUploadAppliesRuleTtl(t *testing.T) {
@@ -242,5 +357,49 @@ func TestCompleteTusUploadAppliesRuleTtl(t *testing.T) {
 	}
 	if entry.TtlSec != 180 {
 		t.Errorf("entry TtlSec = %d, want 180", entry.TtlSec)
+	}
+}
+
+// An overwriting copy is a write to its destination: a write-once entry the
+// PUT and DELETE handlers refuse to change cannot be replaced by a copy either.
+func TestCopyRefusesWriteOnceDestination(t *testing.T) {
+	for _, target := range []string{"/worm/dst.txt", "/worm/"} {
+		t.Run(target, func(t *testing.T) {
+			store := newRenameTestStore()
+			source := newFileEntry("/in/dst.txt", 11)
+			source.Content = []byte("replacement")
+			store.entries["/in/dst.txt"] = source
+			store.entries["/worm/"] = newDirectoryEntry("/worm/", 10)
+			locked := newFileEntry("/worm/dst.txt", 12)
+			locked.Content = []byte("kept")
+			locked.WORMEnforcedAtTsNs = time.Now().UnixNano()
+			store.entries["/worm/dst.txt"] = locked
+
+			server := &FilerServer{
+				filer:          newRenameTestFiler(t, store),
+				option:         &FilerOption{},
+				entryLockTable: util.NewLockTable[util.FullPath](),
+			}
+			if err := server.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{
+				LocationPrefix: "/worm/",
+				Worm:           proto.Bool(true),
+			}); err != nil {
+				t.Fatalf("AddLocationConf: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, target+"?cp.from=/in/dst.txt&overwrite=true&dataOnly=true", http.NoBody)
+			rec := httptest.NewRecorder()
+			server.PostHandler(rec, req, 0)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("copy = %d, want %d; body=%q", rec.Code, http.StatusForbidden, rec.Body.String())
+			}
+			entry, err := store.FindEntry(context.Background(), "/worm/dst.txt")
+			if err != nil {
+				t.Fatalf("FindEntry: %v", err)
+			}
+			if string(entry.Content) != "kept" {
+				t.Errorf("write-once destination replaced: content %q", entry.Content)
+			}
+		})
 	}
 }

@@ -1,9 +1,9 @@
 package s3tables
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -24,7 +24,7 @@ func runUnauthorizedRequest(t *testing.T, m *Manager, fs *s3tablestest.MemFiler,
 	body, err := json.Marshal(input)
 	require.NoError(t, err)
 	identity := &testIdentity{Name: "attacker", Account: &testIdentityAccount{Id: "attacker"}, Actions: []string{"Read"}}
-	ctx := s3_constants.SetIdentityInContext(context.Background(), identity)
+	ctx := s3_constants.SetIdentityInContext(assignedCtx(), identity)
 	req, err := newManagerRequest(ctx, operation, body, "attacker")
 	require.NoError(t, err)
 
@@ -114,7 +114,7 @@ func TestTableAuthorizationDenialMatchesMissing(t *testing.T) {
 
 func TestDeleteTableAuthorizedVersionMismatchStillConflicts(t *testing.T) {
 	fs, manager := startRenameManager(t)
-	err := manager.Execute(context.Background(), NewManagerClient(fs.Client), "DeleteTable", &DeleteTableRequest{
+	err := manager.Execute(assignedCtx(), NewManagerClient(fs.Client), "DeleteTable", &DeleteTableRequest{
 		TableBucketARN: mustBucketARN(t),
 		Namespace:      []string{"ns"},
 		Name:           "t",
@@ -134,7 +134,7 @@ func runRequestAs(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, operation
 	body, err := json.Marshal(input)
 	require.NoError(t, err)
 	identity := &testIdentity{Name: "reader", Account: &testIdentityAccount{Id: "reader"}, Actions: actions}
-	ctx := s3_constants.SetIdentityInContext(context.Background(), identity)
+	ctx := s3_constants.SetIdentityInContext(assignedCtx(), identity)
 	req, err := newManagerRequest(ctx, operation, body, "reader")
 	require.NoError(t, err)
 
@@ -405,4 +405,86 @@ func TestCreateTableDenialMatchesMissingNamespace(t *testing.T) {
 			assert.Equal(t, ErrCodeNoSuchNamespace, resp.Type)
 		})
 	}
+}
+
+// A CreateTable of a name that exists answers the existing table only to a
+// caller who may read it (create-if-not-exists); a caller who may only create
+// is told the name is taken, and nothing about the table (its location).
+func TestCreateExistingTableAnswersOnlyAReaderWithIt(t *testing.T) {
+	fs, manager := startRenameManager(t)
+	manager.SetTrusted(false)
+	manager.SetDefaultAllow(false)
+	request := &CreateTableRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "t", Format: FormatIceberg}
+
+	got := runRequestAs(t, manager, fs, "CreateTable", request, []string{"s3tables:CreateTable"})
+	assert.Equal(t, 409, got.status)
+	assert.Equal(t, ErrCodeTableAlreadyExists, got.body.Type)
+	assert.NotContains(t, got.body.Message, "metadata", "the refusal names no location")
+
+	// positive control: a reader gets the existing table
+	body, err := json.Marshal(request)
+	require.NoError(t, err)
+	identity := &testIdentity{Name: "reader", Account: &testIdentityAccount{Id: "reader"}, Actions: []string{"s3tables:CreateTable", "s3tables:GetTable"}}
+	req, err := newManagerRequest(s3_constants.SetIdentityInContext(assignedCtx(), identity), "CreateTable", body, "reader")
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	manager.handler.HandleRequest(recorder, req, NewManagerClient(fs.Client))
+	require.Equal(t, 200, recorder.Code, recorder.Body.String())
+	var created CreateTableResponse
+	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&created))
+	assert.Equal(t, "s3://"+renameTestBucket+"/ns/t/metadata/v3.metadata.json", created.MetadataLocation)
+}
+
+// CreateView of a name that exists answers the existing view only to a caller
+// who may read it, as CreateTable does for a table.
+func TestCreateExistingViewAnswersOnlyAReaderWithIt(t *testing.T) {
+	fs, manager := startRenameManager(t)
+	requireOK(t, manager, fs, "CreateView", createViewRequest(t, "v"))
+	manager.SetTrusted(false)
+	manager.SetDefaultAllow(false)
+	request := createViewRequest(t, "v")
+	request.MetadataLocation = ""
+
+	got := runRequestAs(t, manager, fs, "CreateView", request, []string{"s3tables:CreateView"})
+	assert.Equal(t, 409, got.status)
+	assert.Equal(t, ErrCodeViewAlreadyExists, got.body.Type)
+	assert.NotContains(t, got.body.Message, "metadata", "the refusal names no location")
+
+	// positive control: a reader gets the existing view
+	body, err := json.Marshal(request)
+	require.NoError(t, err)
+	identity := &testIdentity{Name: "reader", Account: &testIdentityAccount{Id: "reader"}, Actions: []string{"s3tables:CreateView", "s3tables:GetView"}}
+	req, err := newManagerRequest(s3_constants.SetIdentityInContext(assignedCtx(), identity), "CreateView", body, "reader")
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	manager.handler.HandleRequest(recorder, req, NewManagerClient(fs.Client))
+	require.Equal(t, 200, recorder.Code, recorder.Body.String())
+	var created CreateViewResponse
+	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&created))
+	assert.Equal(t, "s3://"+renameTestBucket+"/ns/v/metadata/v1.metadata.json", created.MetadataLocation)
+}
+
+type denyResource string
+
+func (d denyResource) EvaluateIAMPolicy(_ *http.Request, _, resource string, _ *PolicyContext) (bool, bool) {
+	return false, resource == string(d)
+}
+
+// An attached-policy Deny on an absent table refuses the IAM grant fallback,
+// as the same Deny refuses the table once it exists.
+func TestAbsentTargetGrantHonorsTableIdentityDeny(t *testing.T) {
+	fs, m := startRenameManager(t)
+	arn, err := BuildTableARN(DefaultRegion, DefaultAccountID, renameTestBucket, "ns", "ghost")
+	require.NoError(t, err)
+	identity := &testIdentity{Name: "alice", Account: &testIdentityAccount{Id: "111111111111"}, Actions: []string{}}
+	req, err := newManagerRequest(s3_constants.SetIdentityInContext(assignedCtx(), identity), "GetTable", nil, "alice")
+	require.NoError(t, err)
+	grant := func(string, string, *PolicyContext) bool { return true }
+	authorize := func(deny string) bool {
+		m.handler.iamPolicy = denyResource(deny)
+		return m.handler.authorizeAbsentTarget(req, NewManagerClient(fs.Client), "GetTable", renameTestBucket, "ns", "ghost", arn, grant)
+	}
+
+	require.True(t, authorize(""), "the grant lets the caller learn the table is absent")
+	require.False(t, authorize(arn), "a Deny on the table refuses")
 }

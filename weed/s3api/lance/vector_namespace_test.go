@@ -50,7 +50,7 @@ func TestVectorNamespaceIsReadOnlyOverLance(t *testing.T) {
 		{"repoint the index", idx + "/register", `{"location":"s3://vec/vector/elsewhere","mode":"overwrite"}`},
 		{"deregister", idx + "/deregister", `{}`},
 		{"drop", idx + "/drop", `{}`},
-		{"rename out", idx + "/rename", `{"new_id":["vec","other","moved"]}`},
+		{"rename out", idx + "/rename", `{"new_table_name":"moved","new_namespace_id":["vec","other"]}`},
 		{"drop the namespace", "/v1/namespace/vec$vector/drop", `{}`},
 		{"overwrite the namespace", "/v1/namespace/vec$vector/create", `{"mode":"overwrite"}`},
 	} {
@@ -145,15 +145,18 @@ func TestVectorNamespaceVendsWriteCredentialsOnlyToTrustedCallers(t *testing.T) 
 }
 
 // Declaring a name that already exists answers for that table, so naming the
-// index's location on another table gets no credentials to the index.
+// index's location on another table gets no credentials to the index. (A
+// declare naming any location is refused with 400, before anything else;
+// a declare without one answers for the existing table.)
 func TestDeclareOfAnExistingTableKeepsItsLocation(t *testing.T) {
 	h := newTestHarness(t)
 	h.server.SetCredentialVendor(recordingVendor{})
 	h.seedVectorIndex(t, "vec", s3tables.FormatLance)
 	h.mustDo(t, http.MethodPost, "/v1/table/vec$other$tbl/declare", `{}`, http.StatusOK)
 
-	rec := h.mustDo(t, http.MethodPost, "/v1/table/vec$other$tbl/declare",
-		`{"location":"s3://vec/vector/idx","vend_credentials":true}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/vec$other$tbl/declare",
+		`{"location":"s3://vec/vector/idx","vend_credentials":true}`, http.StatusBadRequest)
+	rec := h.mustDo(t, http.MethodPost, "/v1/table/vec$other$tbl/declare", `{"vend_credentials":true}`, http.StatusOK)
 	resp := decode[DeclareTableResponse](t, rec)
 	if resp.Location != "s3://vec/other/tbl" {
 		t.Errorf("location = %q, want the table's own s3://vec/other/tbl", resp.Location)

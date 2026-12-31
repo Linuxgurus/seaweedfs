@@ -2,7 +2,9 @@ package topology
 
 import (
 	"fmt"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -19,9 +21,16 @@ type DataNode struct {
 	Port          int
 	GrpcPort      int
 	PublicUrl     string
-	LastSeen      int64 // unix time in seconds
-	Counter       int   // in race condition, the previous dataNode was not dead
+	LastSeen      int64        // unix time in seconds
+	Counter       atomic.Int32 // active heartbeat streams sharing this node
 	IsTerminating bool
+	// ReportLock is held from applying a report until the clients are told, so
+	// that another stream of the node cannot get in between.
+	ReportLock sync.Mutex
+	// retiredFromWarmup is set, under Topology.warmupLock, as the node is
+	// unregistered: nothing reported through it counts for a warm-up from
+	// then on, since its volumes leave the topology.
+	retiredFromWarmup bool
 
 	// maintenanceMode mirrors the volume server's own flag, reported over the
 	// heartbeat. A server in maintenance is being drained: the master places
@@ -31,6 +40,9 @@ type DataNode struct {
 	// lookupDigest covers the volumes reachable through this node in the volume
 	// layouts, for comparison against what its disks actually hold.
 	lookupDigest atomic.Uint64
+	// lastHeartbeatNs is when the master last processed a heartbeat from the
+	// node, unlike LastSeen which only moves when the node registers.
+	lastHeartbeatNs atomic.Int64
 	// duplicateVolumeIds records that the node last reported one volume id more
 	// than once, which the master cannot represent.
 	duplicateVolumeIds atomic.Bool
@@ -43,6 +55,8 @@ type diskMeta struct {
 	tags           []string
 	diskType       types.DiskType
 	maxVolumeCount int64
+	totalBytes     uint64
+	freeBytes      uint64
 }
 
 func NewDataNode(id string) *DataNode {
@@ -351,14 +365,28 @@ func (dn *DataNode) GetDataCenterId() string {
 }
 
 func (dn *DataNode) GetRack() *Rack {
-	return dn.Parent().(*NodeImpl).value.(*Rack)
+	rack := dn.Parent()
+	if rack == nil {
+		return nil
+	}
+	return rack.GetValue().(*Rack)
+}
+
+func (dn *DataNode) GetRackId() string {
+	if rack := dn.GetRack(); rack != nil {
+		return string(rack.Id())
+	}
+	return ""
 }
 
 func (dn *DataNode) matchesLocation(option *VolumeGrowOption) bool {
-	if option.DataCenter != "" && dn.GetDataCenter().Id() != NodeId(option.DataCenter) {
+	if dn.Parent() == nil {
 		return false
 	}
-	if option.Rack != "" && dn.GetRack().Id() != NodeId(option.Rack) {
+	if option.DataCenter != "" && dn.GetDataCenterId() != option.DataCenter {
+		return false
+	}
+	if option.Rack != "" && dn.GetRackId() != option.Rack {
 		return false
 	}
 	if option.DataNode != "" && dn.Id() != NodeId(option.DataNode) {
@@ -388,6 +416,21 @@ func (dn *DataNode) ServerAddress() pb.ServerAddress {
 	return pb.NewServerAddress(dn.Ip, dn.Port, dn.GrpcPort)
 }
 
+// ToVolumeLocation starts a volume location message for dn, reading its
+// address under the rack lock a re-registering server changes it under.
+func (dn *DataNode) ToVolumeLocation() *master_pb.VolumeLocation {
+	if rack, ok := dn.Parent().(*NodeImpl); ok {
+		rack.RLock()
+		defer rack.RUnlock()
+	}
+	return &master_pb.VolumeLocation{
+		Url:        dn.Url(),
+		PublicUrl:  dn.PublicUrl,
+		DataCenter: dn.GetDataCenterId(),
+		GrpcPort:   uint32(dn.GrpcPort),
+	}
+}
+
 type DataNodeInfo struct {
 	Url       string `json:"Url"`
 	PublicUrl string `json:"PublicUrl"`
@@ -404,11 +447,14 @@ func (dn *DataNode) ToInfo() (info DataNodeInfo) {
 	// aggregated volume info
 	var volumeCount, ecShardCount, maxVolumeCount int64
 	var volumeIds string
+	dn.diskUsages.RLock()
 	for _, diskUsage := range dn.diskUsages.usages {
-		volumeCount += diskUsage.volumeCount
-		ecShardCount += diskUsage.ecShardCount
-		maxVolumeCount += diskUsage.maxVolumeCount
+		usage := diskUsage.snapshot()
+		volumeCount += usage.volumeCount
+		ecShardCount += usage.ecShardCount
+		maxVolumeCount += usage.maxVolumeCount
 	}
+	dn.diskUsages.RUnlock()
 
 	for _, disk := range dn.Children() {
 		d := disk.(*Disk)
@@ -423,6 +469,18 @@ func (dn *DataNode) ToInfo() (info DataNodeInfo) {
 	return
 }
 
+func (dn *DataNode) SetLastHeartbeat(t time.Time) {
+	dn.lastHeartbeatNs.Store(t.UnixNano())
+}
+
+func (dn *DataNode) LastHeartbeat() time.Time {
+	ns := dn.lastHeartbeatNs.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
 func (dn *DataNode) ToDataNodeInfo(filter VolumeFilter) *master_pb.DataNodeInfo {
 	m := &master_pb.DataNodeInfo{
 		Id: string(dn.Id()),
@@ -432,6 +490,8 @@ func (dn *DataNode) ToDataNodeInfo(filter VolumeFilter) *master_pb.DataNodeInfo 
 		GrpcPort:  uint32(dn.GrpcPort),
 		Address:   dn.Url(), // ip:port for connecting to the volume server
 	}
+	m.LastHeartbeatNs = dn.lastHeartbeatNs.Load()
+	m.Maintenance = dn.InMaintenanceMode()
 	if m.DiskInfos == nil {
 		m.DiskInfos = make(map[string]*master_pb.DiskInfo)
 	}
@@ -478,6 +538,8 @@ func (dn *DataNode) ToDataNodeInfo(filter VolumeFilter) *master_pb.DataNodeInfo 
 		// sending all zeros leaves the map nil and falls back.
 		diskType := types.ToDiskType(diskInfo.Type)
 		maxByDisk := make(map[uint32]int64)
+		totalBytesByDisk := make(map[uint32]uint64)
+		freeBytesByDisk := make(map[uint32]uint64)
 		anyCapacity := false
 		for diskID, meta := range metas {
 			if meta.diskType != diskType {
@@ -487,9 +549,17 @@ func (dn *DataNode) ToDataNodeInfo(filter VolumeFilter) *master_pb.DataNodeInfo 
 				anyCapacity = true
 			}
 			maxByDisk[diskID] = meta.maxVolumeCount
+			if meta.totalBytes > 0 {
+				totalBytesByDisk[diskID] = meta.totalBytes
+				freeBytesByDisk[diskID] = meta.freeBytes
+			}
 		}
 		if anyCapacity {
 			diskInfo.MaxVolumeCountByDisk = maxByDisk
+		}
+		if len(totalBytesByDisk) > 0 {
+			diskInfo.DiskTotalBytesByDisk = totalBytesByDisk
+			diskInfo.DiskFreeBytesByDisk = freeBytesByDisk
 		}
 	}
 	return m
@@ -510,6 +580,8 @@ func (dn *DataNode) UpdateDiskTags(tags []*master_pb.DiskTag) {
 			tags:           append([]string(nil), tagInfo.Tags...),
 			diskType:       types.ToDiskType(tagInfo.Type),
 			maxVolumeCount: tagInfo.MaxVolumeCount,
+			totalBytes:     tagInfo.TotalBytes,
+			freeBytes:      tagInfo.FreeBytes,
 		}
 	}
 	dn.Lock()

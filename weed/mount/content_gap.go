@@ -17,6 +17,9 @@ type contentPublication struct {
 	// writes is the handle's pageWrites before its pages were flushed. A
 	// later write is not in the published chunks, so it keeps the handle dirty.
 	writes uint64
+	// deferred is a close's flush after it returned, which skips the name
+	// of a handle a rename left marked.
+	deferred bool
 }
 
 func (p *contentPublication) retire(err error) {
@@ -36,6 +39,9 @@ func (p *contentPublication) abandon() {
 func (wfs *WFS) checkContentPublication(fh *FileHandle, base *filer_pb.Entry) error {
 	if wfs.option.WritebackCache && (fh.writebackContentError == nil || fh.writebackContentError.Load()) {
 		return fmt.Errorf("writeback inode awaits Forget after content refusal: %w", filer_pb.ErrPreconditionFailed)
+	}
+	if fh.nameTaken {
+		return fmt.Errorf("another mount renamed a file onto this unpublished create: %w", filer_pb.ErrPreconditionFailed)
 	}
 	// This guard shares the CAS version with CreateEntry. A rewritten or
 	// manifest bounding range cannot conceal the original kernel WRITE frontier.

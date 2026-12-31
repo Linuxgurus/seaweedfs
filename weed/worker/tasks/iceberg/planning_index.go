@@ -14,8 +14,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 type planningIndex struct {
@@ -30,6 +28,9 @@ type planningIndex struct {
 type planningIndexCompaction struct {
 	ConfigHash string `json:"configHash"`
 	Eligible   bool   `json:"eligible"`
+	// RecheckAfterMs: an open time partition was held back (spatial_open.go) and is released then; past it the cached answer
+	// is stale even when the table has not changed
+	RecheckAfterMs int64 `json:"recheckAfterMs,omitempty"`
 }
 
 type planningIndexRewriteManifests struct {
@@ -158,6 +159,9 @@ func (idx *planningIndex) compactionEligible(config Config) (bool, bool) {
 	if idx.Compaction.ConfigHash != compactionPlanningConfigHash(config) {
 		return false, false
 	}
+	if idx.Compaction.RecheckAfterMs > 0 && time.Now().UnixMilli() >= idx.Compaction.RecheckAfterMs {
+		return false, false
+	}
 	return idx.Compaction.Eligible, true
 }
 
@@ -172,9 +176,14 @@ func (idx *planningIndex) rewriteManifestsEligible(config Config) (bool, bool) {
 }
 
 func compactionPlanningConfigHash(config Config) string {
-	return fmt.Sprintf("target=%d|min=%d|strategy=%s|sortcap=%d",
-		config.TargetFileSizeBytes, config.MinInputFiles,
-		config.RewriteStrategy, config.SortMaxInputBytes)
+	// The open-partition hold and grace change which bins are eligible, and so does the spatial plan (its sort cap and
+	// file order), so a cached answer must not survive a change of any of them. A change of the table property
+	// seaweedfs.compaction.spatial-column is not seen here: the index is keyed on the snapshot, so that waits for the
+	// next write.
+	return fmt.Sprintf("target=%d|min=%d|delratio=%d|applydeletes=%t|strategy=%s|sortcap=%d|hold=%t|grace=%d|spatial=%t",
+		config.TargetFileSizeBytes, config.MinInputFiles, config.DeleteRatioThresholdPercent, config.ApplyDeletes,
+		config.RewriteStrategy, config.SortMaxInputBytes,
+		config.SpatialHoldOpenPartitions, int64(config.SpatialOpenPartitionGrace/time.Second), config.SpatialClustering)
 }
 
 func operationRequested(ops []string, wanted string) bool {
@@ -226,13 +235,16 @@ func buildPlanningIndexFromManifests(
 	}
 
 	if operationRequested(ops, "compact") {
-		eligible, err := hasEligibleCompaction(ctx, filerClient, bucketName, dataPath, manifests, config, meta, nil)
+		eligible, release, err := compactionEligibility(ctx, filerClient, bucketName, dataPath, manifests, config, meta, nil)
 		if err != nil {
 			return nil, err
 		}
 		index.Compaction = &planningIndexCompaction{
 			ConfigHash: compactionPlanningConfigHash(config),
 			Eligible:   eligible,
+		}
+		if !release.IsZero() {
+			index.Compaction.RecheckAfterMs = release.UnixMilli()
 		}
 	}
 
@@ -257,57 +269,43 @@ func persistPlanningIndex(
 	}
 
 	tableDir := path.Join(s3tables.TablesPath, bucketName, tablePath)
-	tableName := path.Base(tableDir)
-	parentDir := path.Dir(tableDir)
-
-	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-		Directory: parentDir,
-		Name:      tableName,
-	})
-	if err != nil {
-		return fmt.Errorf("lookup table entry: %w", err)
-	}
-	if resp == nil || resp.Entry == nil {
-		return fmt.Errorf("table entry not found")
-	}
-
-	existingXattr, ok := resp.Entry.Extended[s3tables.ExtendedKeyMetadata]
-	if !ok || len(existingXattr) == 0 {
-		return fmt.Errorf("no metadata xattr on table entry")
-	}
-
-	var internalMeta map[string]json.RawMessage
-	if err := json.Unmarshal(existingXattr, &internalMeta); err != nil {
-		return fmt.Errorf("unmarshal metadata xattr: %w", err)
-	}
-	if existingState, err := parseTableMetadataEnvelope(existingXattr, bucketName, tablePath); err == nil {
-		index = mergePlanningIndexSections(index, existingState.PlanningIndex)
-	}
-
-	indexJSON, err := json.Marshal(index)
-	if err != nil {
-		return fmt.Errorf("marshal planning index: %w", err)
-	}
-	internalMeta["planningIndex"] = indexJSON
-
-	updatedXattr, err := json.Marshal(internalMeta)
-	if err != nil {
-		return fmt.Errorf("marshal updated metadata xattr: %w", err)
-	}
-
-	expectedExtended := s3tables.SnapshotExtended(resp.Entry.Extended)
-	resp.Entry.Extended[s3tables.ExtendedKeyMetadata] = updatedXattr
-	_, err = client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-		Directory:        parentDir,
-		Entry:            resp.Entry,
-		ExpectedExtended: expectedExtended,
-	})
-	if err != nil {
-		if status.Code(err) == codes.FailedPrecondition {
-			return nil
+	err := s3tables.MutateCatalogEntry(ctx, client, tableDir, nil, func(entry *filer_pb.Entry) error {
+		existingXattr, ok := entry.Extended[s3tables.ExtendedKeyMetadata]
+		if !ok || len(existingXattr) == 0 {
+			return fmt.Errorf("no metadata xattr on table entry")
 		}
+
+		var internalMeta map[string]json.RawMessage
+		if err := json.Unmarshal(existingXattr, &internalMeta); err != nil {
+			return fmt.Errorf("unmarshal metadata xattr: %w", err)
+		}
+		// Each attempt merges into a fresh copy, so a section copied from an
+		// entry that lost the race is not written over a newer one.
+		plan := *index
+		merged := &plan
+		if existingState, err := parseTableMetadataEnvelope(existingXattr, bucketName, tablePath); err == nil {
+			merged = mergePlanningIndexSections(merged, existingState.PlanningIndex)
+		}
+
+		indexJSON, err := json.Marshal(merged)
+		if err != nil {
+			return fmt.Errorf("marshal planning index: %w", err)
+		}
+		internalMeta["planningIndex"] = indexJSON
+
+		updatedXattr, err := json.Marshal(internalMeta)
+		if err != nil {
+			return fmt.Errorf("marshal updated metadata xattr: %w", err)
+		}
+		entry.Extended[s3tables.ExtendedKeyMetadata] = updatedXattr
+		return nil
+	})
+	// The index is advisory: one that lost a race is rebuilt by the next plan.
+	if errors.Is(err, s3tables.ErrConcurrentUpdate) {
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("update table entry: %w", err)
 	}
-
 	return nil
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
 )
 
 // deleteCollectionTimeout bounds one DeleteCollection RPC to a volume server, so
@@ -39,6 +40,9 @@ func (ms *MasterServer) CollectionList(ctx context.Context, req *master_pb.Colle
 }
 
 func (ms *MasterServer) CollectionDelete(ctx context.Context, req *master_pb.CollectionDeleteRequest) (*master_pb.CollectionDeleteResponse, error) {
+	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
 
 	if !ms.Topo.IsLeader() {
 		return nil, raft.NotLeaderError
@@ -62,10 +66,21 @@ func (ms *MasterServer) deleteCollection(ctx context.Context, collectionName str
 	// running to come back for them. Each RPC is bounded on its own.
 	ctx = context.WithoutCancel(ctx)
 
-	normalErr := ms.doDeleteNormalCollection(ctx, collectionName)
+	// Before listing the servers, and held through both passes: a grow still
+	// running, or an assign or grow under the name, would otherwise place a
+	// volume on a server one pass misses, or one that a pass then deletes by name.
+	collection, finish, ok := ms.Topo.FenceGrowth(collectionName)
+	if !ok {
+		return nil
+	}
+	ms.announceCollection(collection)
+	normalErr := ms.doDeleteNormalCollection(ctx, collection)
 	ecErr := ms.doDeleteEcCollection(ctx, collectionName)
+	finish(normalErr == nil)
 
 	if normalErr != nil {
+		// the collection stays and takes writes again
+		ms.announceCollection(collection)
 		if ecErr != nil {
 			glog.ErrorfCtx(ctx, "delete collection %s ec shards: %v", collectionName, ecErr)
 		}
@@ -75,12 +90,43 @@ func (ms *MasterServer) deleteCollection(ctx context.Context, collectionName str
 	return ecErr
 }
 
-func (ms *MasterServer) doDeleteNormalCollection(ctx context.Context, collectionName string) error {
-
-	collection, ok := ms.Topo.FindCollection(collectionName)
-	if !ok {
-		return nil
+// announceCollection tells the clients again where the collection's volumes
+// are. While a delete fences the collection they are listed read-only, so a
+// client stops writing there with file ids it was handed before the fence:
+// the master refuses new assigns in the collection then, but the filer's
+// assign pool would go on handing out ids it drew earlier. After a delete that
+// failed they are listed as they are. The volumes are read and sent in one
+// exclusive hold of fenceAnnouncementLock, ordered after the changes broadcast
+// before it and before those broadcast after it.
+func (ms *MasterServer) announceCollection(collection *topology.Collection) {
+	ms.fenceAnnouncementLock.Lock()
+	defer ms.fenceAnnouncementLock.Unlock()
+	announced := make(map[*topology.DataNode]bool)
+	for _, dn := range collection.ListVolumeServers() {
+		if announced[dn] {
+			continue
+		}
+		announced[dn] = true
+		location := &master_pb.VolumeLocation{
+			Url:        dn.Url(),
+			PublicUrl:  dn.PublicUrl,
+			DataCenter: dn.GetDataCenterId(),
+			GrpcPort:   uint32(dn.GrpcPort),
+		}
+		for _, v := range dn.GetVolumes() {
+			if v.Collection == collection.Name {
+				announceVolume(location, uint32(v.Id), v.IsRemote(), v.ReadOnly, v.ReadOnlyCanDelete)
+			}
+		}
+		if len(location.NewVids) == 0 {
+			continue
+		}
+		ms.Topo.MarkFencedVolumesReadOnly(location)
+		ms.broadcastToClients(&master_pb.KeepConnectedResponse{VolumeLocation: location})
 	}
+}
+
+func (ms *MasterServer) doDeleteNormalCollection(ctx context.Context, collection *topology.Collection) error {
 
 	// One RPC per server, not one per replica: ListVolumeServers reports a node
 	// once for every replica it holds, while DeleteCollection removes the whole
@@ -97,12 +143,7 @@ func (ms *MasterServer) doDeleteNormalCollection(ctx context.Context, collection
 		servers = append(servers, address)
 	}
 
-	if err := ms.deleteCollectionFrom(ctx, collectionName, servers); err != nil {
-		return err
-	}
-	ms.Topo.DeleteCollection(collectionName)
-
-	return nil
+	return ms.deleteCollectionFrom(ctx, collection.Name, servers)
 }
 
 func (ms *MasterServer) doDeleteEcCollection(ctx context.Context, collectionName string) error {
