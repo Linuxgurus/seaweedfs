@@ -36,13 +36,8 @@ func (s *Store) EcShardVolumeDataShards(collection string, vid needle.VolumeId) 
 		}
 	}
 	for _, location := range s.Locations {
-		if location.Directory != "" {
-			if ds := ecDataShardsFromVifDir(collection, location.Directory, vid); ds > 0 {
-				return ds
-			}
-		}
-		if location.IdxDirectory != "" && location.IdxDirectory != location.Directory {
-			if ds := ecDataShardsFromVifDir(collection, location.IdxDirectory, vid); ds > 0 {
+		if info, ambiguous := location.ecEncodeVolumeInfo(collection, vid, location.IdxDirectory); !ambiguous {
+			if ds := int(info.GetEcShardConfig().GetDataShards()); ds > 0 {
 				return ds
 			}
 		}

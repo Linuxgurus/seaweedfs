@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"google.golang.org/grpc"
 )
@@ -41,7 +42,7 @@ func ecConfigDirAndName() (dir string, name string) {
 // than refusing.
 func LoadECConfigFromFiler(grpcDialOption grpc.DialOption, filerAddress pb.ServerAddress) error {
 	dir, name := ecConfigDirAndName()
-	return pb.WithGrpcFilerClient(false, 0, filerAddress, grpcDialOption,
+	return pb.WithGrpcFilerClient(false, 0, filerAddress, grpcDialOption, security.FilerAdminToken,
 		func(client filer_pb.SeaweedFilerClient) error {
 			content, err := filer.ReadInsideFiler(context.Background(), client, dir, name)
 			if err != nil {
@@ -69,7 +70,7 @@ func SaveECConfigToFiler(grpcDialOption grpc.DialOption, filerAddress pb.ServerA
 		return err
 	}
 	dir, name := ecConfigDirAndName()
-	return pb.WithGrpcFilerClient(false, 0, filerAddress, grpcDialOption,
+	return pb.WithGrpcFilerClient(false, 0, filerAddress, grpcDialOption, security.FilerAdminToken,
 		func(client filer_pb.SeaweedFilerClient) error {
 			if err := ensureFilerDirectory(context.Background(), client, dir); err != nil {
 				return err
